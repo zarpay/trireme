@@ -7,13 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
 
 const (
-	DefaultMaxMachines = 3
-	DefaultName        = "trireme-{{user}}-{{rand}}"
+	DefaultMaxMachines     = 3
+	DefaultName            = "trireme-{{user}}-{{rand}}"
+	DefaultRetireIdleAfter = time.Hour
 )
 
 type Config struct {
@@ -22,8 +24,10 @@ type Config struct {
 }
 
 type Machines struct {
-	Max  int    `toml:"max"`
-	Name string `toml:"name"`
+	Max             int           `toml:"max"`
+	Min             int           `toml:"min"`
+	Name            string        `toml:"name"`
+	RetireIdleAfter time.Duration `toml:"retire_idle_after"`
 }
 
 type Providers struct {
@@ -52,7 +56,7 @@ func StatePath(name string) string {
 }
 
 func Load(path string) (Config, error) {
-	c := Config{Machines: Machines{Max: DefaultMaxMachines, Name: DefaultName}}
+	c := Config{Machines: Machines{Max: DefaultMaxMachines, Name: DefaultName, RetireIdleAfter: DefaultRetireIdleAfter}}
 	meta, err := toml.DecodeFile(path, &c)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Config{}, fmt.Errorf("no config at %s: add a [providers.boat] section", path)
@@ -69,6 +73,12 @@ func Load(path string) (Config, error) {
 	}
 	if c.Machines.Max < 0 {
 		return Config{}, fmt.Errorf("reading %s: machines.max is %d, it must be 0 or more", path, c.Machines.Max)
+	}
+	if c.Machines.Min < 0 || c.Machines.Min > c.Machines.Max {
+		return Config{}, fmt.Errorf("reading %s: machines.min is %d, it must be between 0 and machines.max = %d", path, c.Machines.Min, c.Machines.Max)
+	}
+	if c.Machines.RetireIdleAfter <= 0 {
+		return Config{}, fmt.Errorf("reading %s: machines.retire_idle_after is %s, it must be more than 0, such as \"60m\"", path, c.Machines.RetireIdleAfter)
 	}
 	return c, nil
 }

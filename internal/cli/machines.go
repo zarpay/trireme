@@ -47,13 +47,17 @@ func machines(ctx context.Context, now time.Time, out io.Writer) error {
 		return nil
 	}
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "WORKER\tPROVIDER\tTYPE\tSTATE\tAGE\tID")
+	fmt.Fprintln(w, "WORKER\tPROVIDER\tTYPE\tSTATE\tAGE\tIDLE\tID")
 	for _, m := range list {
 		id := m.ProviderID
 		if id == "" {
 			id = "-"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", m.Name, m.Provider, m.Type, m.State, now.Sub(m.CreatedAt).Round(time.Second), id)
+		idle := "-"
+		if m.State == state.MachineReady {
+			idle = now.Sub(m.IdleSince()).Round(time.Second).String()
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", m.Name, m.Provider, m.Type, m.State, now.Sub(m.CreatedAt).Round(time.Second), idle, id)
 	}
 	return w.Flush()
 }

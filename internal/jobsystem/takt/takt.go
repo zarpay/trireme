@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +71,12 @@ func New(ctx context.Context, run Runner) (*Adapter, error) {
 type status struct {
 	Queued   []job     `json:"queued"`
 	Machines []machine `json:"machines"`
+	Recent   []ran     `json:"recent"`
+}
+
+type ran struct {
+	Machine *string   `json:"machine"`
+	EndedAt time.Time `json:"ended_at"`
 }
 
 type job struct {
@@ -172,10 +179,11 @@ func (a *Adapter) CoordinatorPort() int {
 }
 
 type machine struct {
-	Name        string `json:"name"`
-	State       string `json:"state"`
-	Online      bool   `json:"online"`
-	RunningJobs int    `json:"running_jobs"`
+	Name         string    `json:"name"`
+	State        string    `json:"state"`
+	Online       bool      `json:"online"`
+	RunningJobs  int       `json:"running_jobs"`
+	OfflineSince time.Time `json:"offline_since"`
 }
 
 func (a *Adapter) Workers(ctx context.Context) ([]jobsystem.Worker, error) {
@@ -183,9 +191,19 @@ func (a *Adapter) Workers(ctx context.Context) ([]jobsystem.Worker, error) {
 	if err != nil {
 		return nil, err
 	}
+	ended := map[string]time.Time{}
+	for _, r := range s.Recent {
+		if r.Machine != nil && r.EndedAt.After(ended[*r.Machine]) {
+			ended[*r.Machine] = r.EndedAt
+		}
+	}
 	workers := make([]jobsystem.Worker, 0, len(s.Machines))
 	for _, m := range s.Machines {
-		workers = append(workers, jobsystem.Worker{Name: m.Name, State: m.State, Online: m.Online, RunningJobs: m.RunningJobs})
+		w := jobsystem.Worker{Name: m.Name, State: m.State, Online: m.Online, RunningJobs: m.RunningJobs, LastJobEnded: ended[m.Name]}
+		if !m.Online {
+			w.OfflineSince = m.OfflineSince
+		}
+		workers = append(workers, w)
 	}
 	return workers, nil
 }
@@ -238,6 +256,29 @@ func (a *Adapter) Enlist(ctx context.Context, name string, on jobsystem.Shell) e
 		case <-time.After(enlistPoll):
 		}
 	}
+}
+
+var requeued = regexp.MustCompile(`the (\d+) jobs? running there went back to the queue`)
+
+// Drain turns jobs off for the machine. Takt then sends the jobs running
+// there back to the queue, and says how many in words only.
+func (a *Adapter) Drain(ctx context.Context, name string) (int, error) {
+	out, err := a.run(ctx, "machine", "set", name, "--jobs", "off")
+	if err != nil {
+		return 0, err
+	}
+	if strings.Contains(string(out), "nothing was running there") {
+		return 0, nil
+	}
+	if m := requeued.FindSubmatch(out); m != nil {
+		return strconv.Atoi(string(m[1]))
+	}
+	return 0, fmt.Errorf("takt machine set %s --jobs off did not say what ran there: %s", name, strings.TrimSpace(string(out)))
+}
+
+func (a *Adapter) Undrain(ctx context.Context, name string) error {
+	_, err := a.run(ctx, "machine", "set", name, "--jobs", "on")
+	return err
 }
 
 func (a *Adapter) Retire(ctx context.Context, name string) error {

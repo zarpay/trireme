@@ -1,0 +1,264 @@
+package pool_test
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/zarpay/trireme/internal/jobsystem"
+	"github.com/zarpay/trireme/internal/pool"
+	"github.com/zarpay/trireme/internal/provider"
+	"github.com/zarpay/trireme/internal/state"
+)
+
+// ready launches a machine for one work item, lets the work go, and
+// returns the machine's name.
+func (w *world) ready() string {
+	w.t.Helper()
+	w.wait("job", 1, 2048)
+	w.settle()
+	w.jobs.work = nil
+	ms := w.machines()
+	if len(ms) != 1 || ms[0].State != state.MachineReady {
+		w.t.Fatalf("machines = %+v, want one ready", ms)
+	}
+	return ms[0].Name
+}
+
+func (w *world) gone(name, id string) {
+	w.t.Helper()
+	if ms := w.machines(); slices.ContainsFunc(ms, func(m state.Machine) bool { return m.Name == name }) {
+		w.t.Errorf("%s is still on record: %+v", name, ms)
+	}
+	if slices.ContainsFunc(w.provider.running(), func(m provider.Machine) bool { return m.ID == id }) {
+		w.t.Errorf("%s still runs at Boat", id)
+	}
+	if w.jobs.worker(name) {
+		w.t.Errorf("%s is still a worker in Takt", name)
+	}
+}
+
+func (w *world) recorded(kind string) bool {
+	return slices.Contains(w.kinds(), kind)
+}
+
+func TestRetire_DrainsAndRetiresAnIdleMachine(t *testing.T) {
+	w := newLiveWorld(t, "[machines]\nretire_idle_after = \"30m\"\n")
+	name := w.ready()
+	w.advance(10 * time.Minute)
+	w.jobs.set(name, func(wk *jobsystem.Worker) { wk.LastJobEnded = w.time() })
+
+	w.advance(29 * time.Minute)
+	w.pass()
+	if len(w.jobs.drained) != 0 {
+		t.Fatalf("drained %v 29 minutes after the last job ended", w.jobs.drained)
+	}
+
+	w.advance(time.Minute)
+	w.pass()
+	if !slices.Equal(w.jobs.drained, []string{name}) || !slices.Equal(w.jobs.retired, []string{name}) {
+		t.Errorf("drained %v, retired %v", w.jobs.drained, w.jobs.retired)
+	}
+	if !slices.Equal(w.provider.deleted, []string{"bx_1"}) {
+		t.Errorf("deleted = %v", w.provider.deleted)
+	}
+	w.gone(name, "bx_1")
+	if got := w.kinds(); !slices.Equal(got[len(got)-2:], []string{pool.KindRetire, pool.KindDeleted}) {
+		t.Errorf("events = %v", got)
+	}
+}
+
+func TestRetire_NeverRetiresAMachineThatRunsWork(t *testing.T) {
+	w := newLiveWorld(t, "")
+	name := w.ready()
+	w.jobs.set(name, func(wk *jobsystem.Worker) { wk.RunningJobs = 1 })
+	for range 3 {
+		w.advance(time.Hour)
+		w.pass()
+	}
+	if len(w.jobs.drained) != 0 {
+		t.Fatalf("drained %v while it ran work", w.jobs.drained)
+	}
+
+	w.jobs.set(name, func(wk *jobsystem.Worker) { wk.RunningJobs = 0 })
+	w.advance(59 * time.Minute)
+	w.pass()
+	if len(w.jobs.drained) != 0 {
+		t.Errorf("drained %v 59 minutes after it last ran work", w.jobs.drained)
+	}
+}
+
+func TestRetire_KeepsAMachineThatGetsWorkAsItDrains(t *testing.T) {
+	w := newLiveWorld(t, "")
+	name := w.ready()
+	w.jobs.landing = 1
+	w.advance(time.Hour)
+	w.pass()
+
+	if !slices.Equal(w.jobs.drained, []string{name}) || !slices.Equal(w.jobs.undrained, []string{name}) {
+		t.Errorf("drained %v, undrained %v", w.jobs.drained, w.jobs.undrained)
+	}
+	if len(w.provider.deleted) != 0 || len(w.jobs.retired) != 0 {
+		t.Errorf("deleted %v, retired %v", w.provider.deleted, w.jobs.retired)
+	}
+	if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
+		t.Errorf("machines = %+v, want it ready", ms)
+	}
+	if !w.recorded(pool.KindKept) {
+		t.Errorf("events = %v", w.kinds())
+	}
+
+	w.jobs.landing = 0
+	w.advance(time.Minute)
+	w.pass()
+	if len(w.jobs.drained) != 1 {
+		t.Errorf("drained again a minute after it was kept: %v", w.jobs.drained)
+	}
+}
+
+func TestRetire_KeepsMachinesMinUp(t *testing.T) {
+	w := newLiveWorld(t, "[machines]\nmin = 1\n")
+	w.wait("a", 1, 2048)
+	w.wait("b", 1, 2048)
+	w.settle()
+	w.jobs.work = nil
+	w.advance(2 * time.Hour)
+	w.settle()
+
+	if len(w.provider.deleted) != 1 || len(w.machines()) != 1 {
+		t.Errorf("deleted %v, machines %+v; want one of two kept", w.provider.deleted, w.machines())
+	}
+}
+
+func TestRetire_LaunchesUpToMachinesMin(t *testing.T) {
+	w := newLiveWorld(t, "[machines]\nmin = 1\n")
+	w.settle()
+	w.advance(time.Minute)
+	w.settle()
+
+	want := []provider.Spec{{Type: "small", Name: "trireme-hans-r1", Labels: owned}}
+	if got := w.provider.launched(); !slices.EqualFunc(got, want, func(a, b provider.Spec) bool { return a.Name == b.Name && a.Type == b.Type }) {
+		t.Errorf("launches = %+v, want %+v", got, want)
+	}
+}
+
+func TestReconcile_DropsAMachineDeletedAtTheProvider(t *testing.T) {
+	w := newLiveWorld(t, "")
+	name := w.ready()
+	w.provider.vanish("bx_1")
+	w.pass()
+
+	w.gone(name, "bx_1")
+	if !w.recorded(pool.KindVanished) {
+		t.Errorf("events = %v", w.kinds())
+	}
+	if !slices.Equal(w.provider.disconnected, []string{"bx_1"}) {
+		t.Errorf("disconnected = %v, want its forward stopped", w.provider.disconnected)
+	}
+}
+
+func TestReconcile_DeletesAMachineRemovedFromTheJobSystem(t *testing.T) {
+	w := newLiveWorld(t, "")
+	name := w.ready()
+	w.jobs.remove(name)
+	w.pass()
+
+	w.gone(name, "bx_1")
+	if !slices.Equal(w.provider.deleted, []string{"bx_1"}) {
+		t.Errorf("deleted = %v", w.provider.deleted)
+	}
+	if !w.recorded(pool.KindRemoved) {
+		t.Errorf("events = %v", w.kinds())
+	}
+}
+
+func TestReconcile_RetiresMachinesItHasNoRecordOf(t *testing.T) {
+	w := newLiveWorld(t, "")
+	w.provider.add(provider.Machine{ID: "bx_lost", Name: "trireme-hans-lost", Labels: owned})
+	w.provider.add(provider.Machine{ID: "bx_busy", Name: "trireme-hans-busy", Labels: owned})
+	w.jobs.workers = append(w.jobs.workers,
+		jobsystem.Worker{Name: "trireme-hans-lost", Online: true},
+		jobsystem.Worker{Name: "trireme-hans-busy", Online: true, RunningJobs: 1})
+	w.provider.add(provider.Machine{ID: "bx_other_host", Name: "trireme-hans-x", Labels: map[string]string{"trireme.user": "Hans", "trireme.host": "laptop"}})
+	w.pass()
+
+	if !slices.Equal(w.provider.deleted, []string{"bx_lost"}) || !slices.Equal(w.jobs.retired, []string{"trireme-hans-lost"}) {
+		t.Errorf("deleted %v, retired %v; want only the idle lost machine", w.provider.deleted, w.jobs.retired)
+	}
+	if !w.recorded(pool.KindLost) {
+		t.Errorf("events = %v", w.kinds())
+	}
+
+	w.jobs.set("trireme-hans-busy", func(wk *jobsystem.Worker) { wk.RunningJobs = 0 })
+	w.pass()
+	slices.Sort(w.provider.deleted)
+	if !slices.Equal(w.provider.deleted, []string{"bx_busy", "bx_lost"}) {
+		t.Errorf("deleted = %v, want the lost machine retired once its work ended", w.provider.deleted)
+	}
+}
+
+func TestReconcile_RestartsTheForwardOfAnOfflineMachine(t *testing.T) {
+	tests := []struct {
+		name       string
+		comesBack  bool
+		connectErr error
+		retired    bool
+	}{
+		{name: "it comes back", comesBack: true},
+		{name: "it stays offline", retired: true},
+		{name: "the forward fails", connectErr: errors.New("does not reach port 7743"), retired: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newLiveWorld(t, "")
+			name := w.ready()
+			w.jobs.set(name, func(wk *jobsystem.Worker) { wk.Online, wk.OfflineSince = false, w.time() })
+			w.advance(time.Minute)
+			w.pass()
+			if len(w.provider.connected) != 1 {
+				t.Fatalf("connected = %v after a minute offline, want no restart yet", w.provider.connected)
+			}
+
+			w.provider.connectErr = tt.connectErr
+			w.advance(time.Minute)
+			w.pass()
+			if !slices.Equal(w.provider.connected, []string{name, name}) || !slices.Contains(w.provider.disconnected, "bx_1") {
+				t.Fatalf("connected %v, disconnected %v; want the forward restarted", w.provider.connected, w.provider.disconnected)
+			}
+			if !w.recorded(pool.KindReconnect) {
+				t.Errorf("events = %v", w.kinds())
+			}
+
+			if tt.comesBack {
+				w.jobs.set(name, func(wk *jobsystem.Worker) { wk.Online, wk.OfflineSince = true, time.Time{} })
+			}
+			w.advance(2 * time.Minute)
+			w.pass()
+			if tt.retired {
+				w.gone(name, "bx_1")
+				if !w.recorded(pool.KindOffline) {
+					t.Errorf("events = %v", w.kinds())
+				}
+				return
+			}
+			if len(w.provider.deleted) != 0 || len(w.machines()) != 1 {
+				t.Errorf("deleted %v, machines %+v; want it kept", w.provider.deleted, w.machines())
+			}
+		})
+	}
+}
+
+func TestStart_RetiresAMachineLeftDraining(t *testing.T) {
+	w := newLiveWorld(t, "")
+	ctx := context.Background()
+	if err := w.store.AddMachine(ctx, state.Machine{Name: "trireme-hans-d", Provider: "boat", Type: "small", ProviderID: "bx_d", State: state.MachineDraining, CreatedAt: w.now, UpdatedAt: w.now}); err != nil {
+		t.Fatal(err)
+	}
+	w.provider.add(provider.Machine{ID: "bx_d", Name: "trireme-hans-d", Labels: owned})
+	if err := w.engine.Start(ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	w.gone("trireme-hans-d", "bx_d")
+}
