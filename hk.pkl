@@ -1,0 +1,17 @@
+amends "hk:/Config.pkl"
+
+hooks {
+  ["pre-commit"] {
+    steps {
+      ["gofmt"] {
+        glob = List("**/*.go")
+        check = "mise run fmt:check"
+        fix = "mise run fmt"
+      }
+      ["go-vet"] {
+        glob = List("**/*.go", "go.mod", "go.sum")
+        check = "mise run lint"
+      }
+    }
+  }
+}
