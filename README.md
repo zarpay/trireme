@@ -87,7 +87,7 @@ This reads Takt's waiting work every 5 seconds. Work that Takt says waits only f
 trireme serve
 ```
 
-Without `--dry-run`, Trireme launches the machine. It starts it from Boat's base image and labels it with `trireme.user` and `trireme.host`. It runs `boat forward --reverse` for the machine, so the machine reaches the coordinator on port 7743 with no tailnet and no open port, and starts the forward again when it exits. Then it runs Takt's join line on the machine, and the waiting work runs there. While a machine launches and joins, Trireme counts it for the work it was launched for, so the work gets one machine, not one per pass.
+Without `--dry-run`, Trireme launches the machine. It starts it from Boat's base image and labels it with `trireme.user` and `trireme.host`. It runs `boat forward --reverse` for the machine, so the machine reaches the coordinator on port 7743 with no tailnet and no open port, and starts the forward again when it exits or when the machine stops reaching the coordinator through it. Then it runs Takt's join line on the machine, and the waiting work runs there. While a machine launches and joins, Trireme counts it for the work it was launched for, so the work gets one machine, not one per pass.
 
 If a launch or a join fails, Trireme takes the machine out of Takt and deletes it at once. It then waits before it tries that provider and type again: 1 minute after the first failure, then 2, 4 and so on, up to 30 minutes. A machine that joins resets the wait.
 

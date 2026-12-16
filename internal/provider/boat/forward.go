@@ -15,6 +15,10 @@ const (
 	// A forward that ran this long was healthy, so its next restart is quick.
 	forwardHealthy = time.Minute
 	reachTries     = 30
+	// The machine end of a forward can die while `boat forward` here keeps
+	// running, so the machine is checked, not only the process.
+	forwardCheckEvery = 30 * time.Second
+	forwardMisses     = 2
 )
 
 type forward struct {
@@ -60,11 +64,14 @@ func (p *Provider) supervise(ctx context.Context, m provider.Machine, port int) 
 			}
 		}
 		var out bytes.Buffer
-		cmd := p.command(ctx, "forward", m.ID, "--reverse", "--local", strconv.Itoa(port))
+		run, stop := context.WithCancel(ctx)
+		cmd := p.command(run, "forward", m.ID, "--reverse", "--local", strconv.Itoa(port))
 		cmd.Stdout = &out
 		cmd.Stderr = &out
 		started := time.Now()
+		go p.watch(run, stop, m, port)
 		err := cmd.Run()
+		stop()
 		if ctx.Err() != nil {
 			return
 		}
@@ -79,6 +86,35 @@ func (p *Provider) supervise(ctx context.Context, m provider.Machine, port int) 
 		case <-time.After(delay):
 		}
 		delay = min(delay*2, forwardRetryMax)
+	}
+}
+
+// watch stops the forward when the machine no longer reaches the port
+// through it, so that supervise starts a new one.
+func (p *Provider) watch(ctx context.Context, stop context.CancelFunc, m provider.Machine, port int) {
+	probe := fmt.Sprintf("(exec 3<>/dev/tcp/127.0.0.1/%d) 2>/dev/null", port)
+	misses := 0
+	ticker := time.NewTicker(forwardCheckEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if _, err := p.Run(ctx, m, probe); err == nil {
+			misses = 0
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		misses++
+		if misses >= forwardMisses {
+			fmt.Fprintf(p.opts.Log, "%s  %s no longer reaches port %d through its forward; stopping it\n", time.Now().Format("2006-01-02 15:04:05"), m.Name, port)
+			stop()
+			return
+		}
 	}
 }
 
