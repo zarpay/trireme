@@ -7,7 +7,11 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zarpay/trireme/internal/jobsystem/takt"
+	"github.com/zarpay/trireme/internal/service"
 )
+
+// Version is set at build time by the release.
+var Version = "dev"
 
 type deps struct {
 	client *http.Client
@@ -22,7 +26,8 @@ func New(client *http.Client, now func() time.Time, runTakt takt.Runner) *cobra.
 		Short:         "Keep a pool of cloud machines for a job system",
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		Version:       Version,
 	}
-	root.AddCommand(catalogCmd(d), serveCmd(d), statusCmd(), machinesCmd(d), logsCmd())
+	root.AddCommand(catalogCmd(d), serveCmd(d), statusCmd(), machinesCmd(d), logsCmd(), serviceCmd(service.Command()))
 	return root
 }
