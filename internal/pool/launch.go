@@ -398,8 +398,8 @@ func (e *Engine) deleteFailedMachines(ctx context.Context, now time.Time) error 
 }
 
 // resume takes up the machines of an earlier run. Its forwards ended with
-// it, so ready machines connect again; a launch it left half done cannot go
-// on, so that machine goes.
+// it, so ready machines connect again; a launch or a retirement it left half
+// done cannot go on, so that machine goes.
 func (e *Engine) resume(ctx context.Context) error {
 	records, err := e.opts.Store.Machines(ctx)
 	if err != nil {
@@ -408,7 +408,7 @@ func (e *Engine) resume(ctx context.Context) error {
 	for _, r := range records {
 		m := provider.Machine{ID: r.ProviderID, Name: r.Name, Type: r.Type, Labels: e.labels()}
 		switch r.State {
-		case state.MachineLaunching, state.MachineProvisioning, state.MachineEnlisting:
+		case state.MachineLaunching, state.MachineProvisioning, state.MachineEnlisting, state.MachineDraining:
 			e.report(ctx, state.Event{At: e.opts.Now(), Kind: KindDeleted, Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config,
 				Detail: fmt.Sprintf("%s was %s when Trireme last stopped", r.Name, r.State)})
 			e.discard(ctx, r, m)
@@ -419,7 +419,9 @@ func (e *Engine) resume(ctx context.Context) error {
 			}
 			if err != nil {
 				e.fail(r, m, "connect", err)
+				continue
 			}
+			e.reconnected[r.Name] = e.opts.Now()
 		}
 	}
 	return nil

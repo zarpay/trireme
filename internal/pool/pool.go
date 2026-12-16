@@ -70,6 +70,8 @@ type Engine struct {
 	// base outlives each pass: launches and forwards run on it.
 	base     context.Context
 	inFlight sync.WaitGroup
+	// reconnected holds when each offline machine's forward was restarted.
+	reconnected map[string]time.Time
 }
 
 type Result struct {
@@ -81,7 +83,7 @@ func New(opts Options) *Engine {
 	if opts.Rand == nil {
 		opts.Rand = randomSuffix
 	}
-	return &Engine{opts: opts, base: context.Background()}
+	return &Engine{opts: opts, base: context.Background(), reconnected: map[string]time.Time{}}
 }
 
 // Start records the start and takes up the machines an earlier run left:
@@ -104,7 +106,10 @@ func (e *Engine) Wait() {
 
 func (e *Engine) Pass(ctx context.Context) (Result, error) {
 	now := e.opts.Now()
-	if _, err := e.opts.Config.Resolve(""); err != nil {
+	// base is the config of work from no project. It holds the settings
+	// of the whole pool, such as machines.min.
+	base, err := e.opts.Config.Resolve("")
+	if err != nil {
 		return Result{}, err
 	}
 	res := Result{Pass: state.Pass{At: now, DryRun: e.opts.DryRun, Waiting: []state.Waiting{}}}
@@ -118,6 +123,9 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 	}
 	if !e.opts.DryRun {
 		if err := e.deleteFailedMachines(ctx, now); err != nil {
+			return res, err
+		}
+		if err := e.reconcile(ctx, now, base); err != nil {
 			return res, err
 		}
 	}
@@ -233,6 +241,9 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 			return res, err
 		}
 	}
+	if err := e.keepMin(ctx, now, base, cat, launcher, poolSize+planned, &res); err != nil {
+		return res, err
+	}
 	if err := e.opts.Store.SavePass(ctx, res.Pass); err != nil {
 		return res, err
 	}
@@ -261,6 +272,50 @@ func (e *Engine) recordUnlessRepeated(ctx context.Context, ev state.Event, res *
 		return err
 	}
 	if recorded {
+		res.Recorded = append(res.Recorded, ev)
+	}
+	return nil
+}
+
+// keepMin launches the cheapest machines until machines.min are up. They
+// launch with the config of work from no project.
+func (e *Engine) keepMin(ctx context.Context, now time.Time, cfg config.Config, cat catalog.Catalog, l *launcher, up int, res *Result) error {
+	for ; up < cfg.Machines.Min; up++ {
+		t, prov, ok := cheapest(cat, cfg, jobsystem.Requirements{})
+		if !ok {
+			return nil
+		}
+		machine, _ := cfg.Machine(prov)
+		until, err := e.backoffUntil(ctx, prov, t.Name, machine.Key())
+		if err != nil || now.Before(until) {
+			return err
+		}
+		ev := state.Event{At: now, Kind: KindPlanLaunch, Provider: prov, Type: t.Name, Config: machine.Key(),
+			Detail: fmt.Sprintf("machines.min = %d, and %d are up; %s %s is the cheapest type, at $%.3f/h", cfg.Machines.Min, up, prov, t.Name, t.HourlyUSD)}
+		if e.opts.DryRun {
+			if recorded, err := e.recordIfChanged(ctx, ev); err != nil || !recorded {
+				return err
+			}
+			res.Recorded = append(res.Recorded, ev)
+			continue
+		}
+		name, err := l.name(ctx, cfg, prov, t.Name)
+		var refused *nameRefusedError
+		if errors.As(err, &refused) {
+			ev.Kind, ev.Detail = KindNameRefused, fmt.Sprintf("machines.min = %d; %v", cfg.Machines.Min, err)
+			if recorded, err := e.recordIfChanged(ctx, ev); err != nil || !recorded {
+				return err
+			}
+			res.Recorded = append(res.Recorded, ev)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ev.Kind, ev.Machine = KindLaunch, name
+		if err := l.start(ctx, ev, machine, cfg.Source()); err != nil {
+			return err
+		}
 		res.Recorded = append(res.Recorded, ev)
 	}
 	return nil

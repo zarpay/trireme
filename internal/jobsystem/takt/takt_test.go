@@ -182,3 +182,54 @@ func TestValidName(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkers_ReadsWhenEachLastRanWorkAndWentOffline(t *testing.T) {
+	recent, err := open(t, "status-recent.json").Workers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recent) != 1 || recent[0].Name != "rocinante" || recent[0].RunningJobs != 1 || !recent[0].OfflineSince.IsZero() {
+		t.Fatalf("workers = %+v", recent)
+	}
+	if want := mustTime(t, "2026-12-16T19:42:13.002361692+01:00"); !recent[0].LastJobEnded.Equal(want) {
+		t.Errorf("last job ended = %s, want %s", recent[0].LastJobEnded, want)
+	}
+
+	all, err := open(t, "status.json").Workers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range all {
+		if w.Name == "takt-2" && !w.OfflineSince.Equal(mustTime(t, "2026-12-15T14:13:51.509452729+01:00")) {
+			t.Errorf("takt-2 offline since %s", w.OfflineSince)
+		}
+	}
+}
+
+func TestDrain_SaysHowManyJobsWentBackToTheQueue(t *testing.T) {
+	tests := []struct {
+		name    string
+		output  string
+		want    int
+		wantErr bool
+	}{
+		{"nothing ran", "jobs-off-idle.txt", 0, false},
+		{"jobs ran", "jobs-off-busy.txt", 2, false},
+		{"unknown words", "{ unexpected }", 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, err := takt.New(context.Background(), recorded(t, map[string]string{
+				"version --json":                         "version.json",
+				"machine set trireme-hans-r1 --jobs off": tt.output,
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := a.Drain(context.Background(), "trireme-hans-r1")
+			if (err != nil) != tt.wantErr || got != tt.want {
+				t.Errorf("Drain = %d, %v; want %d, error %v", got, err, tt.want, tt.wantErr)
+			}
+		})
+	}
+}

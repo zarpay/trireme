@@ -13,13 +13,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
 
 const (
-	DefaultMaxMachines = 3
-	DefaultName        = "trireme-{{user}}-{{rand}}"
+	DefaultMaxMachines     = 3
+	DefaultName            = "trireme-{{user}}-{{rand}}"
+	DefaultRetireIdleAfter = time.Hour
 
 	SystemPath  = "/etc/trireme/config.toml"
 	ProjectFile = "trireme.toml"
@@ -34,8 +36,10 @@ type Config struct {
 }
 
 type Machines struct {
-	Max  int
-	Name string
+	Max             int
+	Min             int
+	Name            string
+	RetireIdleAfter time.Duration
 }
 
 type Providers struct {
@@ -118,7 +122,7 @@ func Default() Layers {
 // Resolve merges the layers for work submitted from workDir. Without a
 // readable workDir, only the system, user and environment layers count.
 func (l Layers) Resolve(workDir string) (Config, error) {
-	c := Config{Machines: Machines{Max: DefaultMaxMachines, Name: DefaultName}, Files: []string{}}
+	c := Config{Machines: Machines{Max: DefaultMaxMachines, Name: DefaultName, RetireIdleAfter: DefaultRetireIdleAfter}, Files: []string{}}
 	env := environment(l.Env)
 	for _, path := range []string{l.System, l.User} {
 		if err := c.mergeFile(path, false, env); err != nil {
@@ -138,6 +142,9 @@ func (l Layers) Resolve(workDir string) (Config, error) {
 	if c.Providers.Boat == nil {
 		return Config{}, fmt.Errorf("no providers: add a [providers.boat] section to %s", l.User)
 	}
+	if c.Machines.Min > c.Machines.Max {
+		return Config{}, fmt.Errorf("machines.min is %d, it must be at most machines.max = %d", c.Machines.Min, c.Machines.Max)
+	}
 	return c, nil
 }
 
@@ -146,8 +153,10 @@ type layer struct {
 		Boat *boatLayer `toml:"boat"`
 	} `toml:"providers"`
 	Machines struct {
-		Max  *int    `toml:"max"`
-		Name *string `toml:"name"`
+		Max             *int           `toml:"max"`
+		Min             *int           `toml:"min"`
+		Name            *string        `toml:"name"`
+		RetireIdleAfter *time.Duration `toml:"retire_idle_after"`
 	} `toml:"machines"`
 }
 
@@ -183,6 +192,9 @@ func (c *Config) mergeFile(path string, project bool, env map[string]string) err
 	if project && l.Providers.Boat != nil && (l.Providers.Boat.Org != nil || l.Providers.Boat.Environment != nil) {
 		return fmt.Errorf("reading %s: set providers.boat.org and environment in the user config or TRIREME_* variables, not in a project", path)
 	}
+	if project && (l.Machines.Min != nil || l.Machines.RetireIdleAfter != nil) {
+		return fmt.Errorf("reading %s: machines.min and retire_idle_after are for the whole pool: set them in the user config or TRIREME_* variables, not in a project", path)
+	}
 	if err := l.expand(filepath.Dir(path), env); err != nil {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
@@ -193,7 +205,9 @@ func (c *Config) mergeFile(path string, project bool, env map[string]string) err
 
 func (c *Config) merge(l layer) {
 	set(&c.Machines.Max, l.Machines.Max)
+	set(&c.Machines.Min, l.Machines.Min)
 	set(&c.Machines.Name, l.Machines.Name)
+	set(&c.Machines.RetireIdleAfter, l.Machines.RetireIdleAfter)
 	b := l.Providers.Boat
 	if b == nil {
 		return
@@ -318,6 +332,22 @@ var envKeys = map[string]func(*layer, string) error{
 		l.Machines.Max = &n
 		return nil
 	},
+	"TRIREME_MACHINES_MIN": func(l *layer, v string) error {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("TRIREME_MACHINES_MIN is %q, it must be a whole number", v)
+		}
+		l.Machines.Min = &n
+		return nil
+	},
+	"TRIREME_MACHINES_RETIRE_IDLE_AFTER": func(l *layer, v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("TRIREME_MACHINES_RETIRE_IDLE_AFTER is %q, it must be a duration such as 60m", v)
+		}
+		l.Machines.RetireIdleAfter = &d
+		return nil
+	},
 	"TRIREME_MACHINES_NAME":              func(l *layer, v string) error { l.Machines.Name = &v; return nil },
 	"TRIREME_PROVIDERS_BOAT_ORG":         func(l *layer, v string) error { l.boat().Org = &v; return nil },
 	"TRIREME_PROVIDERS_BOAT_ENVIRONMENT": func(l *layer, v string) error { l.boat().Environment = &v; return nil },
@@ -355,6 +385,12 @@ func fromEnv(env map[string]string) (layer, error) {
 func (l layer) validate(source string) error {
 	if l.Machines.Max != nil && *l.Machines.Max < 0 {
 		return fmt.Errorf("reading %s: machines.max is %d, it must be 0 or more", source, *l.Machines.Max)
+	}
+	if l.Machines.Min != nil && *l.Machines.Min < 0 {
+		return fmt.Errorf("reading %s: machines.min is %d, it must be 0 or more", source, *l.Machines.Min)
+	}
+	if l.Machines.RetireIdleAfter != nil && *l.Machines.RetireIdleAfter <= 0 {
+		return fmt.Errorf("reading %s: machines.retire_idle_after is %s, it must be more than 0, such as \"60m\"", source, *l.Machines.RetireIdleAfter)
 	}
 	return nil
 }

@@ -1,0 +1,57 @@
+{
+  "coordinator_version": "0.1.2",
+  "queued": [],
+  "machines": [
+    {
+      "name": "rocinante",
+      "state": "ready",
+      "online": true,
+      "offline_since": "0001-01-01T00:00:00Z",
+      "running_jobs": 1
+    }
+  ],
+  "recent": [
+    {
+      "id": "20261216-194341-3429dbf0",
+      "machine": "rocinante",
+      "state": "running",
+      "started_at": "2026-12-16T19:43:41.98128208+01:00",
+      "ended_at": "0001-01-01T00:00:00Z"
+    },
+    {
+      "id": "20261216-193721-e3d412e7",
+      "machine": "rocinante",
+      "state": "failed",
+      "started_at": "2026-12-16T19:37:21.299428401+01:00",
+      "ended_at": "2026-12-16T19:39:39.909360387+01:00"
+    },
+    {
+      "id": "20261216-193220-7b44e01c",
+      "machine": "trireme-hschne-goenjk",
+      "state": "done",
+      "started_at": "2026-12-16T19:33:27.428664499+01:00",
+      "ended_at": "2026-12-16T19:38:41.98083006+01:00"
+    },
+    {
+      "id": "20261216-193154-7d9d7251",
+      "machine": "rocinante",
+      "state": "cancelled",
+      "started_at": "2026-12-16T19:31:54.661841886+01:00",
+      "ended_at": "2026-12-16T19:42:13.002361692+01:00"
+    },
+    {
+      "id": "20261216-183619-91be4559",
+      "machine": null,
+      "state": "cancelled",
+      "started_at": "0001-01-01T00:00:00Z",
+      "ended_at": "2026-12-16T19:31:20.657838128+01:00"
+    },
+    {
+      "id": "20261216-183600-a26281bf",
+      "machine": "rocinante",
+      "state": "cancelled",
+      "started_at": "2026-12-16T19:28:13.907138691+01:00",
+      "ended_at": "2026-12-16T19:31:28.797004049+01:00"
+    }
+  ]
+}

@@ -104,16 +104,17 @@ func describeEvent(ev state.Event, dryRun bool) string {
 		if dryRun {
 			verb = "would launch"
 		}
-		return fmt.Sprintf("%s  %s %s %s for %s: %s", at, verb, ev.Provider, ev.Type, ev.Work, ev.Detail)
+		return fmt.Sprintf("%s  %s %s %s%s: %s", at, verb, ev.Provider, ev.Type, forWork(ev), ev.Detail)
 	case pool.KindLaunch:
-		return fmt.Sprintf("%s  launch %s %s as %s for %s: %s", at, ev.Provider, ev.Type, ev.Machine, ev.Work, ev.Detail)
+		return fmt.Sprintf("%s  launch %s %s as %s%s: %s", at, ev.Provider, ev.Type, ev.Machine, forWork(ev), ev.Detail)
 	case pool.KindCovered:
 		return fmt.Sprintf("%s  %s waits for %s: %s", at, ev.Work, ev.Machine, ev.Detail)
 	case pool.KindBackoff:
 		return fmt.Sprintf("%s  %s waits, %s %s backs off: %s", at, ev.Work, ev.Provider, ev.Type, ev.Detail)
 	case pool.KindNameRefused:
 		return fmt.Sprintf("%s  %s waits, no free machine name: %s", at, ev.Work, ev.Detail)
-	case pool.KindEnlisted, pool.KindProvisioned, pool.KindFailed, pool.KindDeleted, pool.KindDeleteFailed:
+	case pool.KindEnlisted, pool.KindProvisioned, pool.KindFailed, pool.KindDeleted, pool.KindDeleteFailed,
+		pool.KindRetire, pool.KindKept, pool.KindVanished, pool.KindRemoved, pool.KindLost, pool.KindReconnect, pool.KindOffline:
 		return fmt.Sprintf("%s  %s %s: %s", at, ev.Machine, ev.Kind, ev.Detail)
 	case pool.KindPoolFull:
 		return fmt.Sprintf("%s  %s waits, the pool is full: %s", at, ev.Work, ev.Detail)
@@ -125,4 +126,11 @@ func describeEvent(ev state.Event, dryRun bool) string {
 		return fmt.Sprintf("%s  started: %s", at, ev.Detail)
 	}
 	return fmt.Sprintf("%s  %s: %s", at, ev.Kind, ev.Detail)
+}
+
+func forWork(ev state.Event) string {
+	if ev.Work == "" {
+		return ""
+	}
+	return " for " + ev.Work
 }

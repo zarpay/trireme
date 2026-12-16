@@ -25,6 +25,11 @@ type fakeJobs struct {
 	joinThenFail bool
 	enlisted     []string
 	retired      []string
+	// landing is how many jobs Takt has placed on a worker when it is
+	// drained, as when work lands between a pass and the drain.
+	landing   int
+	drained   []string
+	undrained []string
 }
 
 func newFakeJobs() *fakeJobs {
@@ -68,6 +73,37 @@ func (f *fakeJobs) Retire(_ context.Context, name string) error {
 	return nil
 }
 
+func (f *fakeJobs) Drain(_ context.Context, name string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.drained = append(f.drained, name)
+	return f.landing, nil
+}
+
+func (f *fakeJobs) Undrain(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.undrained = append(f.undrained, name)
+	return nil
+}
+
+// set changes the worker named name, as the job system would.
+func (f *fakeJobs) set(name string, change func(*jobsystem.Worker)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.workers {
+		if f.workers[i].Name == name {
+			change(&f.workers[i])
+		}
+	}
+}
+
+func (f *fakeJobs) remove(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.workers = slices.DeleteFunc(f.workers, func(w jobsystem.Worker) bool { return w.Name == name })
+}
+
 func (f *fakeJobs) worker(name string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -93,7 +129,9 @@ type fakeProvider struct {
 	failScript     string
 	ran            []string
 	launches       []provider.Spec
+	connectErr     error
 	connected      []string
+	disconnected   []string
 	deleted        []string
 	refusedDeletes []string
 }
@@ -203,10 +241,21 @@ func (f *fakeProvider) Connect(_ context.Context, m provider.Machine, port int) 
 		return errors.New("wrong port")
 	}
 	f.connected = append(f.connected, m.Name)
-	return nil
+	return f.connectErr
 }
 
-func (f *fakeProvider) Disconnect(provider.Machine) {}
+func (f *fakeProvider) Disconnect(m provider.Machine) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.disconnected = append(f.disconnected, m.ID)
+}
+
+// vanish deletes a machine as someone in the provider's console would.
+func (f *fakeProvider) vanish(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.machines, id)
+}
 
 func (f *fakeProvider) add(m provider.Machine) {
 	f.mu.Lock()

@@ -313,3 +313,14 @@ func TestProvision_FailureDeletesTheMachineAndBacksOffItsConfig(t *testing.T) {
 		t.Errorf("outcome of good-2 = %q, want another config not backed off", got)
 	}
 }
+
+func TestConfig_PoolSettingsStayOutOfProjects(t *testing.T) {
+	w := newLiveWorld(t, "")
+	file := w.write("p/trireme.toml", "[machines]\nretire_idle_after = \"1m\"\n")
+	w.waitFrom("job", w.folder("p"))
+	res := w.settle()
+
+	if got := res.Pass.Waiting[0].Outcome; !strings.Contains(got, file) || !strings.Contains(got, "for the whole pool") {
+		t.Errorf("outcome = %q, want it to name %s", got, file)
+	}
+}

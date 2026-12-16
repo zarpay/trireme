@@ -63,17 +63,19 @@ CREATE TABLE IF NOT EXISTS last_pass (
 // position, so a database from an older Trireme gains what it lacks.
 var migrations = []string{
 	`ALTER TABLE machines ADD COLUMN provider_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE machines ADD COLUMN busy_at TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE machines ADD COLUMN config TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE events ADD COLUMN config TEXT NOT NULL DEFAULT ''`,
 }
 
-// Machine states. Launching, provisioning, enlisting and failed machines
-// exist or may exist at the provider; retired ones are gone.
+// Machine states. Launching, provisioning, enlisting, draining and failed
+// machines exist or may exist at the provider; retired ones are gone.
 const (
 	MachineLaunching    = "launching"
 	MachineProvisioning = "provisioning"
 	MachineEnlisting    = "enlisting"
 	MachineReady        = "ready"
+	MachineDraining     = "draining"
 	MachineFailed       = "failed"
 	MachineRetired      = "retired"
 )
@@ -253,6 +255,17 @@ type Machine struct {
 	State     string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	// BusyAt is when the machine last ran work, as far as Trireme saw.
+	// Zero means it has run none.
+	BusyAt time.Time
+}
+
+// IdleSince is when a ready machine last ran work or became ready.
+func (m Machine) IdleSince() time.Time {
+	if m.BusyAt.After(m.UpdatedAt) {
+		return m.BusyAt
+	}
+	return m.UpdatedAt
 }
 
 // AddMachine records a machine about to launch. It takes the name of a
@@ -262,7 +275,7 @@ func (s *Store) AddMachine(ctx context.Context, m Machine) error {
 		`INSERT INTO machines (name, provider, type, provider_id, config_source, config, state, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT (name) DO UPDATE SET provider = excluded.provider, type = excluded.type,
-		   provider_id = excluded.provider_id, config_source = excluded.config_source, config = excluded.config, state = excluded.state,
+		   provider_id = excluded.provider_id, config_source = excluded.config_source, config = excluded.config, state = excluded.state, busy_at = '',
 		   created_at = excluded.created_at, updated_at = excluded.updated_at
 		 WHERE machines.state = 'retired'`,
 		m.Name, m.Provider, m.Type, m.ProviderID, m.ConfigSource, m.Config, m.State, formatTime(m.CreatedAt), formatTime(m.UpdatedAt))
@@ -287,6 +300,13 @@ func (s *Store) SetMachine(ctx context.Context, name, state, providerID string, 
 	return nil
 }
 
+func (s *Store) SetBusy(ctx context.Context, name string, at time.Time) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE machines SET busy_at = ? WHERE name = ?`, formatTime(at), name); err != nil {
+		return fmt.Errorf("updating machine %s: %w", name, err)
+	}
+	return nil
+}
+
 // Machines lists the machines that are not retired, oldest first.
 func (s *Store) Machines(ctx context.Context) ([]Machine, error) {
 	return s.machines(ctx, `WHERE state != 'retired' ORDER BY created_at, name`)
@@ -301,7 +321,7 @@ func (s *Store) MachineNamed(ctx context.Context, name string) (Machine, bool, e
 }
 
 func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Machine, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config_source, config, state, created_at, updated_at FROM machines `+where, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config_source, config, state, created_at, updated_at, busy_at FROM machines `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading machines: %w", err)
 	}
@@ -309,8 +329,8 @@ func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Mach
 	machines := []Machine{}
 	for rows.Next() {
 		var m Machine
-		var created, updated string
-		if err := rows.Scan(&m.Name, &m.Provider, &m.Type, &m.ProviderID, &m.ConfigSource, &m.Config, &m.State, &created, &updated); err != nil {
+		var created, updated, busy string
+		if err := rows.Scan(&m.Name, &m.Provider, &m.Type, &m.ProviderID, &m.ConfigSource, &m.Config, &m.State, &created, &updated, &busy); err != nil {
 			return nil, fmt.Errorf("reading machines: %w", err)
 		}
 		if m.CreatedAt, err = parseTime(created); err != nil {
@@ -318,6 +338,11 @@ func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Mach
 		}
 		if m.UpdatedAt, err = parseTime(updated); err != nil {
 			return nil, fmt.Errorf("reading machines: %w", err)
+		}
+		if busy != "" {
+			if m.BusyAt, err = parseTime(busy); err != nil {
+				return nil, fmt.Errorf("reading machines: %w", err)
+			}
 		}
 		machines = append(machines, m)
 	}

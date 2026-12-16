@@ -28,6 +28,12 @@ type Worker struct {
 	State       string
 	Online      bool
 	RunningJobs int
+	// OfflineSince is when the job system lost the worker. Zero while it
+	// is online.
+	OfflineSince time.Time
+	// LastJobEnded is when the last job the job system remembers on this
+	// worker ended. Zero means none it remembers.
+	LastJobEnded time.Time
 }
 
 // Shell runs a script on a machine and returns what it printed.
@@ -43,5 +49,10 @@ type Adapter interface {
 	// Enlist joins the machine as a worker named name, and returns once the
 	// job system can give it work.
 	Enlist(ctx context.Context, name string, on Shell) error
+	// Drain stops the job system from giving the worker work, and returns
+	// how many jobs were running there. Those jobs go back to the queue.
+	Drain(ctx context.Context, name string) (int, error)
+	// Undrain lets a drained worker take work again.
+	Undrain(ctx context.Context, name string) error
 	Retire(ctx context.Context, name string) error
 }
