@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zarpay/trireme/internal/catalog"
@@ -22,6 +23,12 @@ const (
 	KindNoType       = "no-type"
 	KindPoolFull     = "pool-full"
 	KindCatalogStale = "catalog-stale"
+	KindCovered      = "covered"
+	KindBackoff      = "backoff"
+	KindNameRefused  = "name-refused"
+	KindEnlisted     = "enlisted"
+	KindFailed       = "failed"
+	KindDeleted      = "deleted"
 
 	catalogMaxAge     = 24 * time.Hour
 	catalogRetryAfter = time.Hour
@@ -44,11 +51,24 @@ type Options struct {
 	ConfigPath  string
 	CatalogPath string
 	DryRun      bool
+	// User and Host name this Trireme. Its machines carry them as labels,
+	// and their names may use them.
+	User string
+	Host string
+	// Rand gives {{rand}} in machine names. Nil means a random suffix.
+	Rand func() string
+	// Notify hears of the events that happen between passes, such as a
+	// machine that joined or failed. It may be called from several
+	// goroutines at once.
+	Notify func(state.Event)
 }
 
 type Engine struct {
 	opts             Options
 	lastRefreshTried time.Time
+	// base outlives each pass: launches and forwards run on it.
+	base     context.Context
+	inFlight sync.WaitGroup
 }
 
 type Result struct {
@@ -57,11 +77,28 @@ type Result struct {
 }
 
 func New(opts Options) *Engine {
-	return &Engine{opts: opts}
+	if opts.Rand == nil {
+		opts.Rand = randomSuffix
+	}
+	return &Engine{opts: opts, base: context.Background()}
 }
 
+// Start records the start and takes up the machines an earlier run left:
+// it connects the ready ones again and deletes those caught mid-launch.
 func (e *Engine) Start(ctx context.Context, detail string) error {
-	return e.opts.Store.Record(ctx, state.Event{At: e.opts.Now(), Kind: KindStart, Detail: detail})
+	e.base = ctx
+	if err := e.opts.Store.Record(ctx, state.Event{At: e.opts.Now(), Kind: KindStart, Detail: detail}); err != nil {
+		return err
+	}
+	if e.opts.DryRun {
+		return nil
+	}
+	return e.resume(ctx)
+}
+
+// Wait returns once every launch that a pass started has ended.
+func (e *Engine) Wait() {
+	e.inFlight.Wait()
 }
 
 func (e *Engine) Pass(ctx context.Context) (Result, error) {
@@ -79,10 +116,20 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 	if err != nil {
 		return res, fmt.Errorf("reading waiting work: %w", err)
 	}
+	if !e.opts.DryRun {
+		if err := e.deleteFailedMachines(ctx, now); err != nil {
+			return res, err
+		}
+	}
 	poolSize, err := e.opts.Store.PoolSize(ctx)
 	if err != nil {
 		return res, err
 	}
+	coming, err := e.coming(ctx, now, cat)
+	if err != nil {
+		return res, err
+	}
+	launcher := &launcher{engine: e, cfg: cfg, now: now}
 
 	slices.SortStableFunc(work, func(a, b jobsystem.Work) int {
 		return a.WaitingSince.Compare(b.WaitingSince)
@@ -110,25 +157,63 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 		}
 		event := state.Event{At: now, Work: w.ID}
 		t, prov, ok := cheapest(cat, w.Requirements)
-		switch {
+		var until time.Time
+		if ok {
+			if until, err = e.backoffUntil(ctx, prov, t.Name); err != nil {
+				return res, err
+			}
+		}
+		launched := false
+		switch m, covered := coming.claim(w.Requirements); {
+		case covered:
+			event.Kind, event.Provider, event.Type, event.Machine = KindCovered, m.Provider, m.Type, m.Name
+			event.Detail = fmt.Sprintf("needs %s; %s; %s %s, which is %s, will take it", needs, noRoom, m.Provider, m.Name, m.State)
+			waiting.Outcome = fmt.Sprintf("waits for %s (%s)", m.Name, m.State)
 		case !ok:
 			event.Kind = KindNoType
 			event.Detail = fmt.Sprintf("needs %s; %s; no machine type in the catalogue fits", needs, noRoom)
 			waiting.Outcome = "fits no machine type"
+		case now.Before(until):
+			event.Kind, event.Provider, event.Type = KindBackoff, prov, t.Name
+			event.Detail = fmt.Sprintf("needs %s; %s; %s %s failed and is not tried again before %s", needs, noRoom, prov, t.Name, until.Local().Format("15:04:05"))
+			waiting.Outcome = fmt.Sprintf("waits: %s %s failed, next try at %s", prov, t.Name, until.Local().Format("15:04:05"))
 		case poolSize+planned >= cfg.Machines.Max:
 			event.Kind, event.Provider, event.Type = KindPoolFull, prov, t.Name
 			event.Detail = fmt.Sprintf("needs %s; %s; %s %s would fit, but the pool is full at machines.max = %d", needs, noRoom, prov, t.Name, cfg.Machines.Max)
 			waiting.Outcome = fmt.Sprintf("waits: the pool is full (machines.max = %d)", cfg.Machines.Max)
 		default:
-			planned++
 			event.Kind, event.Provider, event.Type = KindPlanLaunch, prov, t.Name
 			event.Detail = fmt.Sprintf("needs %s; %s; %s %s is the cheapest type that fits, at $%.3f/h", needs, noRoom, prov, t.Name, t.HourlyUSD)
 			waiting.Outcome = fmt.Sprintf("launch %s %s", prov, t.Name)
 			if e.opts.DryRun {
+				planned++
 				waiting.Outcome = "would " + waiting.Outcome
+				break
 			}
+			name, err := launcher.name(ctx, prov, t.Name)
+			var refused *nameRefusedError
+			if errors.As(err, &refused) {
+				event.Kind = KindNameRefused
+				event.Detail = fmt.Sprintf("needs %s; %s; %v", needs, noRoom, err)
+				waiting.Outcome = "waits: no free machine name"
+				break
+			}
+			if err != nil {
+				return res, err
+			}
+			planned++
+			launched = true
+			event.Kind, event.Machine = KindLaunch, name
+			waiting.Outcome = fmt.Sprintf("launching %s %s as %s", prov, t.Name, name)
 		}
 		res.Pass.Waiting = append(res.Pass.Waiting, waiting)
+		if launched {
+			if err := launcher.start(ctx, event); err != nil {
+				return res, err
+			}
+			res.Recorded = append(res.Recorded, event)
+			continue
+		}
 		recorded, err := e.recordIfChanged(ctx, event)
 		if err != nil {
 			return res, err
@@ -150,7 +235,7 @@ func (e *Engine) recordIfChanged(ctx context.Context, ev state.Event) (bool, err
 	if err != nil {
 		return false, err
 	}
-	if ok && last.Kind == ev.Kind && last.Provider == ev.Provider && last.Type == ev.Type {
+	if ok && last.Kind == ev.Kind && last.Provider == ev.Provider && last.Type == ev.Type && last.Machine == ev.Machine {
 		return false, nil
 	}
 	return true, e.opts.Store.Record(ctx, ev)

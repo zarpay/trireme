@@ -14,7 +14,7 @@ When jobs wait in [Takt](https://github.com/crmne/takt) and none of your machine
 
 [Boat](https://boat.dev) is the first cloud provider.
 
-Trireme is at an early stage. Today it builds the catalogue: the machine types each provider offers, with their size, price and whether your plan allows them. It also watches Takt and says which machine it would launch for work that waits, but it does not launch machines yet.
+Trireme is at an early stage. It builds the catalogue: the machine types each provider offers, with their size, price and whether your plan allows them. It watches Takt, and when work waits that none of your machines can take, it launches a Boat machine and adds it to Takt. It does not remove idle machines yet: remove them with `takt remove` and `boat delete`.
 
 ## Install
 
@@ -42,7 +42,23 @@ Trireme launches at most 3 machines. Set `machines.max` to change that:
 max = 5
 ```
 
-Trireme signs in to Boat as you. It reads the sign-in of the `boat` CLI (run `boat login` once), or `BOAT_API_KEY` if it is set. It never writes Boat's own config.
+Trireme names each machine from the `machines.name` template. The default is `trireme-{{user}}-{{rand}}`. A template can use `{{user}}`, `{{host}}`, `{{seq}}` (1 for the first machine Trireme launched, 2 for the next), `{{provider}}`, `{{type}}` and `{{rand}}` (six random letters and digits):
+
+```toml
+[machines]
+name = "pool-{{host}}-{{seq}}"
+```
+
+A name must follow Takt's rule: lowercase letters, digits and `-`, at most 63 characters, and not `local`. Trireme refuses a name that a Takt machine or a Boat machine has already, unless Trireme itself launched and deleted that machine. In Takt, a new machine with a name in use takes that name, and the old machine loses its access. So with a template without `{{rand}}`, work can wait for a free name.
+
+Set `environment` to start Boat machines in a [Boat environment](https://docs.boat.dev/concepts.md) other than your default one:
+
+```toml
+[providers.boat]
+environment = "takt"
+```
+
+Trireme signs in to Boat as you. It reads the sign-in of the `boat` CLI (run `boat login` once), or `BOAT_API_KEY` if it is set. It never writes Boat's own config. It also needs the `boat` CLI, on your `PATH` or in `~/.ascii/bin`, for SSH and for the forward that connects each machine to Takt, which Boat's API does not offer.
 
 ## Usage
 
@@ -65,7 +81,28 @@ If a refresh fails, Trireme keeps the last good catalogue and tells you what fai
 trireme serve --dry-run
 ```
 
-This reads Takt's waiting work every 5 seconds. Work that Takt says waits only for room, or that has waited 10 seconds, needs a new machine. For that work, Trireme picks the cheapest machine type that fits it and records what it would launch. It launches nothing. Without `--dry-run`, `serve` refuses to start for now. It needs a tested version of Takt (0.1.6, with a 0.1.2 coordinator) and says so if yours differs.
+This reads Takt's waiting work every 5 seconds. Work that Takt says waits only for room, or that has waited 10 seconds, needs a new machine. For that work, Trireme picks the cheapest machine type that fits it and records what it would launch. It launches nothing. `serve` needs a tested version of Takt (0.1.6, with a 0.1.2 coordinator) and says so if yours differs.
+
+```sh
+trireme serve
+```
+
+Without `--dry-run`, Trireme launches the machine. It starts it from Boat's base image and labels it with `trireme.user` and `trireme.host`. It runs `boat forward --reverse` for the machine, so the machine reaches the coordinator on port 7743 with no tailnet and no open port, and starts the forward again when it exits. Then it runs Takt's join line on the machine, and the waiting work runs there. While a machine launches and joins, Trireme counts it for the work it was launched for, so the work gets one machine, not one per pass.
+
+If a launch or a join fails, Trireme takes the machine out of Takt and deletes it at once. It then waits before it tries that provider and type again: 1 minute after the first failure, then 2, 4 and so on, up to 30 minutes. A machine that joins resets the wait.
+
+Trireme acts only on machines with its own `trireme.user` and `trireme.host` labels. When it starts again, it connects its ready machines again and deletes those it left halfway through a launch.
+
+```sh
+trireme machines
+```
+
+This lists the machines in the pool:
+
+```
+WORKER           PROVIDER  TYPE   STATE  AGE    ID
+trireme-you-x3k  boat      small  ready  4m12s  bx_4hk2m9qa
+```
 
 ```sh
 trireme status
@@ -89,4 +126,10 @@ Trireme keeps its records in `~/.local/state/trireme/trireme.db`, so decisions s
 mise install     # Go, hk and the pre-commit hook
 mise run check   # Format, vet and test
 mise run build   # Build ./trireme
+```
+
+The tests run against fakes. One test launches a real `small` Boat machine, adds it to your local Takt coordinator and deletes it again. It costs a few cents and runs only when you ask for it:
+
+```sh
+TRIREME_LIVE=1 TRIREME_LIVE_BOAT_ORG=ZAR go test -run TestLive ./internal/provider/boat/
 ```

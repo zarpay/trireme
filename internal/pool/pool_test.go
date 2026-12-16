@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,25 +17,6 @@ import (
 	"github.com/zarpay/trireme/internal/provider"
 	"github.com/zarpay/trireme/internal/state"
 )
-
-type fakeJobs struct {
-	work []jobsystem.Work
-}
-
-func (f *fakeJobs) Work(context.Context) ([]jobsystem.Work, error) { return f.work, nil }
-
-type fakeProvider struct {
-	types     []provider.MachineType
-	err       error
-	refreshes int
-}
-
-func (f *fakeProvider) Name() string { return "boat" }
-
-func (f *fakeProvider) MachineTypes(context.Context) ([]provider.MachineType, error) {
-	f.refreshes++
-	return f.types, f.err
-}
 
 var boatTypes = []provider.MachineType{
 	{Name: "large", VCPU: 8, MemoryGB: 16, HourlyUSD: 0.072, Traits: []string{"linux", "amd64"}, Available: true},
@@ -45,21 +28,37 @@ var boatTypes = []provider.MachineType{
 type world struct {
 	t        *testing.T
 	dir      string
+	dryRun   bool
+	clock    sync.Mutex
 	now      time.Time
 	jobs     *fakeJobs
 	provider *fakeProvider
 	store    *state.Store
 	engine   *pool.Engine
+	rands    int
 }
 
+// newWorld plans in a dry run.
 func newWorld(t *testing.T, config string) *world {
+	t.Helper()
+	return build(t, config, true)
+}
+
+// newLiveWorld launches machines.
+func newLiveWorld(t *testing.T, config string) *world {
+	t.Helper()
+	return build(t, config, false)
+}
+
+func build(t *testing.T, config string, dryRun bool) *world {
 	t.Helper()
 	w := &world{
 		t:        t,
 		dir:      t.TempDir(),
+		dryRun:   dryRun,
 		now:      time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC),
-		jobs:     &fakeJobs{},
-		provider: &fakeProvider{types: boatTypes},
+		jobs:     newFakeJobs(),
+		provider: newFakeProvider(),
 	}
 	if err := os.WriteFile(w.path("config.toml"), []byte("[providers.boat]\n"+config), 0o644); err != nil {
 		t.Fatal(err)
@@ -88,11 +87,29 @@ func (w *world) restart() {
 		Jobs:        w.jobs,
 		Providers:   []provider.Provider{w.provider},
 		Store:       store,
-		Now:         func() time.Time { return w.now },
+		Now:         w.time,
 		ConfigPath:  w.path("config.toml"),
 		CatalogPath: w.path("catalog.json"),
-		DryRun:      true,
+		DryRun:      w.dryRun,
+		User:        "Hans",
+		Host:        "box.local",
+		Rand: func() string {
+			w.rands++
+			return fmt.Sprintf("r%d", w.rands)
+		},
 	})
+}
+
+func (w *world) time() time.Time {
+	w.clock.Lock()
+	defer w.clock.Unlock()
+	return w.now
+}
+
+func (w *world) advance(d time.Duration) {
+	w.clock.Lock()
+	defer w.clock.Unlock()
+	w.now = w.now.Add(d)
 }
 
 func (w *world) pass() pool.Result {

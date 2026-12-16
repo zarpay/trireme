@@ -9,28 +9,69 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/zarpay/trireme/internal/provider"
 )
 
 const (
-	limitsURL = "https://boat.dev/api/v1/limits"
+	apiURL    = "https://boat.dev/api/v1"
+	limitsURL = apiURL + "/limits"
 	sizesURL  = "https://docs.boat.dev/machines.md"
 )
 
 var ErrSignedOut = errors.New("not signed in to Boat: run `boat login` or set BOAT_API_KEY")
 
-type Provider struct {
-	org    string
-	token  string
-	client *http.Client
+type Options struct {
+	Org         string
+	Environment string
+	Token       string
+	Client      *http.Client
+	// CLI is the boat binary, for what Boat's API does not offer: SSH and
+	// reverse forwards. Empty means FindCLI's answer.
+	CLI string
+	// User and Host are this Trireme's labels. Delete refuses machines
+	// without them.
+	User string
+	Host string
+	Log  io.Writer
 }
 
-func New(org, token string, client *http.Client) *Provider {
-	return &Provider{org: org, token: token, client: client}
+type Provider struct {
+	opts Options
+
+	mu       sync.Mutex
+	forwards map[string]*forward
+}
+
+func New(opts Options) *Provider {
+	if opts.CLI == "" {
+		opts.CLI = FindCLI()
+	}
+	if opts.Log == nil {
+		opts.Log = io.Discard
+	}
+	return &Provider{opts: opts, forwards: map[string]*forward{}}
+}
+
+// FindCLI looks for boat on PATH, then where Boat's installer puts it.
+func FindCLI() string {
+	if path, err := exec.LookPath("boat"); err == nil {
+		return path
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	path := filepath.Join(home, ".ascii", "bin", "boat")
+	if info, err := os.Stat(path); err == nil && info.Mode()&0o111 != 0 {
+		return path
+	}
+	return ""
 }
 
 func (p *Provider) Name() string {
@@ -78,7 +119,7 @@ type size struct {
 }
 
 func (p *Provider) MachineTypes(ctx context.Context) ([]provider.MachineType, error) {
-	if p.token == "" {
+	if p.opts.Token == "" {
 		return nil, ErrSignedOut
 	}
 	l, err := p.limits(ctx)
@@ -124,8 +165,8 @@ func (p *Provider) MachineTypes(ctx context.Context) ([]provider.MachineType, er
 
 func (p *Provider) limits(ctx context.Context) (limits, error) {
 	u := limitsURL
-	if p.org != "" {
-		u += "?" + url.Values{"org": {p.org}}.Encode()
+	if p.opts.Org != "" {
+		u += "?" + url.Values{"org": {p.opts.Org}}.Encode()
 	}
 	body, err := p.get(ctx, u, true)
 	if err != nil {
@@ -156,9 +197,23 @@ func (p *Provider) get(ctx context.Context, u string, auth bool) ([]byte, error)
 		return nil, err
 	}
 	if auth {
-		req.Header.Set("Authorization", "Bearer "+p.token)
+		req.Header.Set("Authorization", "Bearer "+p.opts.Token)
 	}
-	resp, err := p.client.Do(req)
+	return p.send(req)
+}
+
+type statusError struct {
+	code   int
+	status string
+	msg    string
+}
+
+func (e *statusError) Error() string {
+	return e.status + ": " + e.msg
+}
+
+func (p *Provider) send(req *http.Request) ([]byte, error) {
+	resp, err := p.opts.Client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -167,8 +222,8 @@ func (p *Provider) get(ctx context.Context, u string, auth bool) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, errorMessage(body))
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, &statusError{code: resp.StatusCode, status: resp.Status, msg: errorMessage(body)}
 	}
 	return body, nil
 }

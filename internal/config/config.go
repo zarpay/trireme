@@ -11,7 +11,10 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-const DefaultMaxMachines = 3
+const (
+	DefaultMaxMachines = 3
+	DefaultName        = "trireme-{{user}}-{{rand}}"
+)
 
 type Config struct {
 	Providers Providers `toml:"providers"`
@@ -19,7 +22,8 @@ type Config struct {
 }
 
 type Machines struct {
-	Max int `toml:"max"`
+	Max  int    `toml:"max"`
+	Name string `toml:"name"`
 }
 
 type Providers struct {
@@ -27,7 +31,8 @@ type Providers struct {
 }
 
 type Boat struct {
-	Org string `toml:"org"`
+	Org         string `toml:"org"`
+	Environment string `toml:"environment"`
 }
 
 func Home() string {
@@ -47,7 +52,7 @@ func StatePath(name string) string {
 }
 
 func Load(path string) (Config, error) {
-	c := Config{Machines: Machines{Max: DefaultMaxMachines}}
+	c := Config{Machines: Machines{Max: DefaultMaxMachines, Name: DefaultName}}
 	meta, err := toml.DecodeFile(path, &c)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Config{}, fmt.Errorf("no config at %s: add a [providers.boat] section", path)

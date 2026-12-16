@@ -71,11 +71,21 @@ func setupServe(t *testing.T) *env {
 	return e
 }
 
-func TestServe_RefusesWithoutDryRun(t *testing.T) {
+func TestMachines_ListsThePool(t *testing.T) {
 	e := setupServe(t)
-	_, err := e.runWith(t, context.Background(), "0.1.6", "serve")
-	if err == nil || !strings.Contains(err.Error(), "--dry-run") {
-		t.Errorf("error = %v", err)
+	out, err := e.runWith(t, context.Background(), "0.1.6", "machines")
+	if err != nil || !strings.Contains(out, "has not run yet") {
+		t.Fatalf("machines before serve = %q, %v", out, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if out, err := e.runTo(t, ctx, &stopAfterPass{cancel: cancel}, "0.1.6", "serve", "--dry-run", "--every", "1h"); err != nil {
+		t.Fatalf("serve: %v\n%s", err, out)
+	}
+	out, err = e.runWith(t, context.Background(), "0.1.6", "machines")
+	if err != nil || !strings.Contains(out, "The pool has no machines.") {
+		t.Errorf("machines after a dry run = %q, %v", out, err)
 	}
 }
 

@@ -7,6 +7,8 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"os"
+	"os/user"
 	"slices"
 	"text/tabwriter"
 
@@ -51,14 +53,32 @@ func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
 }
 
 func refresh(ctx context.Context, d deps, path string) (catalog.Catalog, error) {
-	providers, err := configuredProviders(d)
+	providers, err := configuredProviders(d, owner{}, io.Discard)
 	if err != nil {
 		return catalog.Catalog{}, err
 	}
 	return catalog.Refresh(ctx, path, providers, d.now())
 }
 
-func configuredProviders(d deps) ([]provider.Provider, error) {
+// owner is who this Trireme runs as. Its machines carry these labels.
+type owner struct {
+	user string
+	host string
+}
+
+func currentOwner() (owner, error) {
+	u, err := user.Current()
+	if err != nil {
+		return owner{}, fmt.Errorf("reading the current user: %w", err)
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		return owner{}, fmt.Errorf("reading the host name: %w", err)
+	}
+	return owner{user: u.Username, host: host}, nil
+}
+
+func configuredProviders(d deps, o owner, log io.Writer) ([]provider.Provider, error) {
 	cfg, err := config.Load(config.UserPath())
 	if err != nil {
 		return nil, err
@@ -69,7 +89,15 @@ func configuredProviders(d deps) ([]provider.Provider, error) {
 		if err != nil {
 			return nil, fmt.Errorf("boat: %w", err)
 		}
-		providers = append(providers, boat.New(b.Org, token, d.client))
+		providers = append(providers, boat.New(boat.Options{
+			Org:         b.Org,
+			Environment: b.Environment,
+			Token:       token,
+			Client:      d.client,
+			User:        o.user,
+			Host:        o.host,
+			Log:         log,
+		}))
 	}
 	if len(providers) == 0 {
 		return nil, fmt.Errorf("no providers in %s: add a [providers.boat] section", config.UserPath())

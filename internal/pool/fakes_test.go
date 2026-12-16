@@ -1,0 +1,209 @@
+package pool_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
+
+	"github.com/zarpay/trireme/internal/jobsystem"
+	"github.com/zarpay/trireme/internal/jobsystem/takt"
+	"github.com/zarpay/trireme/internal/provider"
+)
+
+type fakeJobs struct {
+	work []jobsystem.Work
+
+	mu        sync.Mutex
+	workers   []jobsystem.Worker
+	enlistErr error
+	// joinThenFail leaves the worker joined but not ready, as a join line
+	// that dies half way does.
+	joinThenFail bool
+	enlisted     []string
+	retired      []string
+}
+
+func newFakeJobs() *fakeJobs {
+	return &fakeJobs{work: []jobsystem.Work{}, workers: []jobsystem.Worker{}}
+}
+
+func (f *fakeJobs) Work(context.Context) ([]jobsystem.Work, error) { return f.work, nil }
+
+func (f *fakeJobs) Workers(context.Context) ([]jobsystem.Worker, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.workers), nil
+}
+
+func (f *fakeJobs) CheckName(name string) error { return takt.ValidName(name) }
+
+func (f *fakeJobs) CoordinatorPort() int { return 7743 }
+
+func (f *fakeJobs) Enlist(ctx context.Context, name string, on jobsystem.Shell) error {
+	if _, err := on(ctx, "join "+name); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.enlisted = append(f.enlisted, name)
+	if f.joinThenFail {
+		f.workers = append(f.workers, jobsystem.Worker{Name: name, State: "getting ready"})
+	}
+	if f.enlistErr != nil {
+		return f.enlistErr
+	}
+	f.workers = append(f.workers, jobsystem.Worker{Name: name, State: "ready", Online: true})
+	return nil
+}
+
+func (f *fakeJobs) Retire(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retired = append(f.retired, name)
+	f.workers = slices.DeleteFunc(f.workers, func(w jobsystem.Worker) bool { return w.Name == name })
+	return nil
+}
+
+func (f *fakeJobs) worker(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.ContainsFunc(f.workers, func(w jobsystem.Worker) bool { return w.Name == name })
+}
+
+type fakeProvider struct {
+	types     []provider.MachineType
+	err       error
+	refreshes int
+
+	mu       sync.Mutex
+	machines map[string]provider.Machine
+	ids      int
+	// hold, when set, keeps each launch waiting until it is closed.
+	hold      chan struct{}
+	launchErr error
+	// createThenFail makes a failed launch leave a machine behind, as a
+	// machine that never gets ready does.
+	createThenFail bool
+	launches       []provider.Spec
+	connected      []string
+	deleted        []string
+	refusedDeletes []string
+}
+
+func newFakeProvider() *fakeProvider {
+	return &fakeProvider{types: boatTypes, machines: map[string]provider.Machine{}}
+}
+
+func (f *fakeProvider) Name() string { return "boat" }
+
+func (f *fakeProvider) MachineTypes(context.Context) ([]provider.MachineType, error) {
+	f.refreshes++
+	return f.types, f.err
+}
+
+func (f *fakeProvider) Launch(ctx context.Context, spec provider.Spec) (provider.Machine, error) {
+	f.mu.Lock()
+	f.launches = append(f.launches, spec)
+	hold := f.hold
+	f.mu.Unlock()
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-ctx.Done():
+			return provider.Machine{}, ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.launchErr != nil && !f.createThenFail {
+		return provider.Machine{}, f.launchErr
+	}
+	f.ids++
+	m := provider.Machine{ID: fmt.Sprintf("bx_%d", f.ids), Name: spec.Name, Type: spec.Type, State: "ready", Labels: maps.Clone(spec.Labels)}
+	f.machines[m.ID] = m
+	return m, f.launchErr
+}
+
+func (f *fakeProvider) List(_ context.Context, labels map[string]string) ([]provider.Machine, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []provider.Machine{}
+	for _, m := range f.machines {
+		match := true
+		for k, v := range labels {
+			if m.Labels[k] != v {
+				match = false
+			}
+		}
+		if match {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeProvider) HasName(_ context.Context, name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range f.machines {
+		if m.Name == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Delete refuses, as Boat's provider does, a machine without this
+// Trireme's labels, and notes that it was asked to.
+func (f *fakeProvider) Delete(_ context.Context, m provider.Machine) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	live, ok := f.machines[m.ID]
+	if !ok {
+		return nil
+	}
+	if !provider.Owned(live, "Hans", "box.local") {
+		f.refusedDeletes = append(f.refusedDeletes, m.ID)
+		return provider.ErrNotOwned
+	}
+	delete(f.machines, m.ID)
+	f.deleted = append(f.deleted, m.ID)
+	return nil
+}
+
+func (f *fakeProvider) Run(context.Context, provider.Machine, string) ([]byte, error) {
+	return nil, nil
+}
+
+func (f *fakeProvider) Connect(_ context.Context, m provider.Machine, port int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if port != 7743 {
+		return errors.New("wrong port")
+	}
+	f.connected = append(f.connected, m.Name)
+	return nil
+}
+
+func (f *fakeProvider) Disconnect(provider.Machine) {}
+
+func (f *fakeProvider) add(m provider.Machine) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.machines[m.ID] = m
+}
+
+func (f *fakeProvider) running() []provider.Machine {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Collect(maps.Values(f.machines))
+}
+
+func (f *fakeProvider) launched() []provider.Spec {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.launches)
+}

@@ -1,0 +1,412 @@
+package pool
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/zarpay/trireme/internal/catalog"
+	"github.com/zarpay/trireme/internal/config"
+	"github.com/zarpay/trireme/internal/jobsystem"
+	"github.com/zarpay/trireme/internal/provider"
+	"github.com/zarpay/trireme/internal/state"
+)
+
+const (
+	KindLaunch       = "launch"
+	KindDeleteFailed = "delete-failed"
+
+	backoffBase = time.Minute
+	backoffMax  = 30 * time.Minute
+
+	// Takt places waiting work on a new worker within a few seconds. Until
+	// then the work still waits, and the machine still counts as coming, so
+	// that the work gets no second machine.
+	settleAfterEnlist = 30 * time.Second
+
+	cleanupTimeout   = 2 * time.Minute
+	retryDeleteAfter = time.Minute
+	nameTries        = 5
+)
+
+// incoming holds the machines on their way into the pool. Each takes one
+// waiting work item that fits it.
+type incoming struct {
+	machines []comingMachine
+}
+
+type comingMachine struct {
+	state.Machine
+	size    provider.MachineType
+	known   bool
+	claimed bool
+}
+
+func (e *Engine) coming(ctx context.Context, now time.Time, cat catalog.Catalog) (*incoming, error) {
+	records, err := e.opts.Store.Machines(ctx)
+	if err != nil {
+		return nil, err
+	}
+	in := &incoming{}
+	for _, r := range records {
+		switch {
+		case r.State == state.MachineLaunching, r.State == state.MachineEnlisting:
+		case r.State == state.MachineReady && now.Sub(r.UpdatedAt) < settleAfterEnlist:
+		default:
+			continue
+		}
+		cm := comingMachine{Machine: r}
+		for _, t := range cat.Providers[r.Provider] {
+			if t.Name == r.Type {
+				cm.size, cm.known = t, true
+				cm.size.Available = true
+			}
+		}
+		in.machines = append(in.machines, cm)
+	}
+	return in, nil
+}
+
+// claim gives r a coming machine. A machine of a type the catalogue no
+// longer lists fits anything, so that no work gets a second machine.
+func (in *incoming) claim(r jobsystem.Requirements) (state.Machine, bool) {
+	for i := range in.machines {
+		m := &in.machines[i]
+		if m.claimed || (m.known && !fits(m.size, r)) {
+			continue
+		}
+		m.claimed = true
+		return m.Machine, true
+	}
+	return state.Machine{}, false
+}
+
+func (e *Engine) backoffUntil(ctx context.Context, prov, typ string) (time.Time, error) {
+	n, last, err := e.opts.Store.Streak(ctx, prov, typ, KindFailed, KindEnlisted)
+	if err != nil || n == 0 {
+		return time.Time{}, err
+	}
+	return last.Add(min(backoffBase<<min(n-1, 10), backoffMax)), nil
+}
+
+type nameRefusedError struct{ reason string }
+
+func (e *nameRefusedError) Error() string { return e.reason }
+
+// launcher starts the launches of one pass.
+type launcher struct {
+	engine   *Engine
+	cfg      config.Config
+	now      time.Time
+	workers  []jobsystem.Worker
+	loaded   bool
+	reserved []string
+}
+
+func (l *launcher) name(ctx context.Context, prov, typ string) (string, error) {
+	e := l.engine
+	p, err := e.provider(prov)
+	if err != nil {
+		return "", err
+	}
+	if !l.loaded {
+		if l.workers, err = e.opts.Jobs.Workers(ctx); err != nil {
+			return "", fmt.Errorf("reading workers: %w", err)
+		}
+		l.loaded = true
+	}
+	launches, err := e.opts.Store.CountEvents(ctx, KindLaunch)
+	if err != nil {
+		return "", err
+	}
+	values := nameValues{
+		user:     nameSafe(e.opts.User),
+		host:     nameSafe(e.opts.Host),
+		provider: prov,
+		typ:      typ,
+		seq:      launches + len(l.reserved) + 1,
+	}
+	tried := []string{}
+	reasons := []string{}
+	for range nameTries {
+		values.rand = e.opts.Rand()
+		name, err := renderName(l.cfg.Machines.Name, values)
+		if err != nil {
+			return "", &nameRefusedError{reason: err.Error()}
+		}
+		if slices.Contains(tried, name) {
+			break
+		}
+		tried = append(tried, name)
+		if err := e.opts.Jobs.CheckName(name); err != nil {
+			return "", &nameRefusedError{reason: fmt.Sprintf("machines.name %q gives %v", l.cfg.Machines.Name, err)}
+		}
+		why, err := l.taken(ctx, p, name)
+		if err != nil {
+			return "", err
+		}
+		if why == "" {
+			l.reserved = append(l.reserved, name)
+			return name, nil
+		}
+		reasons = append(reasons, name+" "+why)
+	}
+	return "", &nameRefusedError{reason: "refused every name machines.name gave, so that no machine loses its own: " + strings.Join(reasons, "; ")}
+}
+
+// taken says why name is not free. A name Trireme's own record launched and
+// retired is free again.
+func (l *launcher) taken(ctx context.Context, p provider.Provider, name string) (string, error) {
+	if slices.Contains(l.reserved, name) {
+		return "goes to another launch in this pass", nil
+	}
+	rec, ours, err := l.engine.opts.Store.MachineNamed(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if ours && rec.State != state.MachineRetired {
+		return "is in the pool already", nil
+	}
+	if ours {
+		return "", nil
+	}
+	for _, w := range l.workers {
+		if w.Name == name {
+			return "is a worker in the job system already", nil
+		}
+	}
+	exists, err := p.HasName(ctx, name)
+	if err != nil {
+		return "", fmt.Errorf("looking up %s at %s: %w", name, p.Name(), err)
+	}
+	if exists {
+		return fmt.Sprintf("exists at %s already", p.Name()), nil
+	}
+	return "", nil
+}
+
+func (l *launcher) start(ctx context.Context, ev state.Event) error {
+	e := l.engine
+	rec := state.Machine{
+		Name:         ev.Machine,
+		Provider:     ev.Provider,
+		Type:         ev.Type,
+		ConfigSource: e.opts.ConfigPath,
+		State:        state.MachineLaunching,
+		CreatedAt:    l.now,
+		UpdatedAt:    l.now,
+	}
+	if err := e.opts.Store.AddMachine(ctx, rec); err != nil {
+		return err
+	}
+	if err := e.opts.Store.Record(ctx, ev); err != nil {
+		return err
+	}
+	e.inFlight.Add(1)
+	go func() {
+		defer e.inFlight.Done()
+		e.launch(rec)
+	}()
+	return nil
+}
+
+// launch takes a machine from launch to enlisted. On any failure it deletes
+// the machine at once.
+func (e *Engine) launch(rec state.Machine) {
+	ctx := e.base
+	p, err := e.provider(rec.Provider)
+	if err != nil {
+		e.fail(rec, provider.Machine{}, "launch", err)
+		return
+	}
+	started := e.opts.Now()
+	m, err := p.Launch(ctx, provider.Spec{Type: rec.Type, Name: rec.Name, Labels: e.labels()})
+	if err != nil {
+		e.fail(rec, m, "launch", err)
+		return
+	}
+	if err := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineEnlisting, m.ID, e.opts.Now()); err != nil {
+		e.fail(rec, m, "launch", err)
+		return
+	}
+	if err := p.Connect(ctx, m, e.opts.Jobs.CoordinatorPort()); err != nil {
+		e.fail(rec, m, "connect", err)
+		return
+	}
+	shell := func(ctx context.Context, script string) ([]byte, error) { return p.Run(ctx, m, script) }
+	if err := e.opts.Jobs.Enlist(ctx, rec.Name, shell); err != nil {
+		e.fail(rec, m, "enlist", err)
+		return
+	}
+	now := e.opts.Now()
+	if err := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineReady, "", now); err != nil {
+		e.fail(rec, m, "enlist", err)
+		return
+	}
+	e.report(ctx, state.Event{
+		At: now, Kind: KindEnlisted, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type,
+		Detail: fmt.Sprintf("%s (%s) joined the job system %s after its launch", rec.Name, m.ID, now.Sub(started).Round(time.Second)),
+	})
+}
+
+func (e *Engine) fail(rec state.Machine, m provider.Machine, stage string, cause error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.base), cleanupTimeout)
+	defer cancel()
+	e.report(ctx, state.Event{
+		At: e.opts.Now(), Kind: KindFailed, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type,
+		Detail: fmt.Sprintf("%s of %s failed: %v", stage, rec.Name, cause),
+	})
+	e.discard(ctx, rec, m)
+}
+
+// discard takes a machine out of the job system and deletes it. A machine
+// it cannot delete stays failed, and a later pass tries again.
+func (e *Engine) discard(ctx context.Context, rec state.Machine, m provider.Machine) {
+	ev := state.Event{Machine: rec.Name, Provider: rec.Provider, Type: rec.Type}
+	p, err := e.provider(rec.Provider)
+	if err != nil {
+		e.deleteFailed(ctx, ev, rec, err)
+		return
+	}
+	if err := e.retire(ctx, rec.Name); err != nil {
+		e.deleteFailed(ctx, ev, rec, err)
+		return
+	}
+	if m.ID == "" {
+		m.ID = rec.ProviderID
+	}
+	if m.ID == "" {
+		found, ok, err := e.find(ctx, p, rec.Name)
+		if err != nil {
+			e.deleteFailed(ctx, ev, rec, err)
+			return
+		}
+		if !ok {
+			e.retired(ctx, ev, rec.Name, fmt.Sprintf("%s never came up at %s, so there is nothing to delete", rec.Name, p.Name()))
+			return
+		}
+		m = found
+	}
+	p.Disconnect(m)
+	if err := p.Delete(ctx, m); err != nil {
+		rec.ProviderID = m.ID
+		e.deleteFailed(ctx, ev, rec, err)
+		return
+	}
+	e.retired(ctx, ev, rec.Name, fmt.Sprintf("deleted %s (%s) at %s", rec.Name, m.ID, p.Name()))
+}
+
+func (e *Engine) retired(ctx context.Context, ev state.Event, name, detail string) {
+	ev.At, ev.Kind, ev.Detail = e.opts.Now(), KindDeleted, detail
+	if err := e.opts.Store.SetMachine(ctx, name, state.MachineRetired, "", ev.At); err != nil {
+		ev.Detail += fmt.Sprintf("; but recording that failed: %v", err)
+	}
+	e.report(ctx, ev)
+}
+
+func (e *Engine) deleteFailed(ctx context.Context, ev state.Event, rec state.Machine, err error) {
+	ev.At, ev.Kind = e.opts.Now(), KindDeleteFailed
+	ev.Detail = fmt.Sprintf("could not delete %s: %v; trying again in %s", rec.Name, err, retryDeleteAfter)
+	if setErr := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineFailed, rec.ProviderID, ev.At); setErr != nil {
+		ev.Detail += fmt.Sprintf("; recording that failed too: %v", setErr)
+	}
+	e.report(ctx, ev)
+}
+
+// retire takes the worker out of the job system, if it got that far.
+func (e *Engine) retire(ctx context.Context, name string) error {
+	workers, err := e.opts.Jobs.Workers(ctx)
+	if err != nil {
+		return fmt.Errorf("reading workers: %w", err)
+	}
+	for _, w := range workers {
+		if w.Name == name {
+			if err := e.opts.Jobs.Retire(ctx, name); err != nil {
+				return fmt.Errorf("removing %s from the job system: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// find looks up a machine by name among those that carry this Trireme's
+// labels, for a launch that ended before the provider named its id.
+func (e *Engine) find(ctx context.Context, p provider.Provider, name string) (provider.Machine, bool, error) {
+	machines, err := p.List(ctx, e.labels())
+	if err != nil {
+		return provider.Machine{}, false, fmt.Errorf("listing machines at %s: %w", p.Name(), err)
+	}
+	for _, m := range machines {
+		if m.Name == name && provider.Owned(m, e.opts.User, e.opts.Host) {
+			return m, true, nil
+		}
+	}
+	return provider.Machine{}, false, nil
+}
+
+// deleteFailedMachines tries again to delete machines whose deletion failed.
+func (e *Engine) deleteFailedMachines(ctx context.Context, now time.Time) error {
+	records, err := e.opts.Store.Machines(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if r.State == state.MachineFailed && now.Sub(r.UpdatedAt) >= retryDeleteAfter {
+			e.discard(ctx, r, provider.Machine{ID: r.ProviderID, Name: r.Name, Labels: e.labels()})
+		}
+	}
+	return nil
+}
+
+// resume takes up the machines of an earlier run. Its forwards ended with
+// it, so ready machines connect again; a launch it left half done cannot go
+// on, so that machine goes.
+func (e *Engine) resume(ctx context.Context) error {
+	records, err := e.opts.Store.Machines(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		m := provider.Machine{ID: r.ProviderID, Name: r.Name, Type: r.Type, Labels: e.labels()}
+		switch r.State {
+		case state.MachineLaunching, state.MachineEnlisting:
+			e.report(ctx, state.Event{At: e.opts.Now(), Kind: KindDeleted, Machine: r.Name, Provider: r.Provider, Type: r.Type,
+				Detail: fmt.Sprintf("%s was %s when Trireme last stopped", r.Name, r.State)})
+			e.discard(ctx, r, m)
+		case state.MachineReady:
+			p, err := e.provider(r.Provider)
+			if err == nil {
+				err = p.Connect(e.base, m, e.opts.Jobs.CoordinatorPort())
+			}
+			if err != nil {
+				e.fail(r, m, "connect", err)
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Engine) provider(name string) (provider.Provider, error) {
+	for _, p := range e.opts.Providers {
+		if p.Name() == name {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("no provider %s is configured", name)
+}
+
+func (e *Engine) labels() map[string]string {
+	return map[string]string{provider.LabelUser: e.opts.User, provider.LabelHost: e.opts.Host}
+}
+
+// report records an event that no pass returns, and hands it to Notify.
+func (e *Engine) report(ctx context.Context, ev state.Event) {
+	if err := e.opts.Store.Record(ctx, ev); err != nil {
+		ev.Detail += fmt.Sprintf(" (not recorded: %v)", err)
+	}
+	if e.opts.Notify != nil {
+		e.opts.Notify(ev)
+	}
+}

@@ -49,6 +49,22 @@ CREATE TABLE IF NOT EXISTS last_pass (
 );
 `
 
+// migrations run in order on a database whose user_version is below their
+// position, so a database from an older Trireme gains what it lacks.
+var migrations = []string{
+	`ALTER TABLE machines ADD COLUMN provider_id TEXT NOT NULL DEFAULT ''`,
+}
+
+// Machine states. Launching, enlisting and failed machines exist or may
+// exist at the provider; retired ones are gone.
+const (
+	MachineLaunching = "launching"
+	MachineEnlisting = "enlisting"
+	MachineReady     = "ready"
+	MachineFailed    = "failed"
+	MachineRetired   = "retired"
+)
+
 type Store struct {
 	db *sql.DB
 }
@@ -92,11 +108,30 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}
-	if _, err := db.Exec(schema); err != nil {
+	if err := prepare(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("preparing %s: %w", path, err)
 	}
 	return &Store{db: db}, nil
+}
+
+func prepare(db *sql.DB) error {
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	for i := version; i < len(migrations); i++ {
+		if _, err := db.Exec(migrations[i]); err != nil {
+			return fmt.Errorf("migration %d: %w", i+1, err)
+		}
+		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
+			return fmt.Errorf("migration %d: %w", i+1, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -189,6 +224,118 @@ func (s *Store) PoolSize(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("counting machines: %w", err)
 	}
 	return n, nil
+}
+
+type Machine struct {
+	Name         string
+	Provider     string
+	Type         string
+	ProviderID   string
+	ConfigSource string
+	State        string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+// AddMachine records a machine about to launch. It takes the name of a
+// retired machine, whose launch and retirement stay in the event log.
+func (s *Store) AddMachine(ctx context.Context, m Machine) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO machines (name, provider, type, provider_id, config_source, state, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT (name) DO UPDATE SET provider = excluded.provider, type = excluded.type,
+		   provider_id = excluded.provider_id, config_source = excluded.config_source, state = excluded.state,
+		   created_at = excluded.created_at, updated_at = excluded.updated_at
+		 WHERE machines.state = 'retired'`,
+		m.Name, m.Provider, m.Type, m.ProviderID, m.ConfigSource, m.State, formatTime(m.CreatedAt), formatTime(m.UpdatedAt))
+	if err != nil {
+		return fmt.Errorf("recording machine %s: %w", m.Name, err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return fmt.Errorf("recording machine %s: a machine of that name is still in the pool", m.Name)
+	}
+	return nil
+}
+
+// SetMachine moves a machine to state. An empty providerID keeps the one
+// on record.
+func (s *Store) SetMachine(ctx context.Context, name, state, providerID string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE machines SET state = ?, provider_id = CASE WHEN ? = '' THEN provider_id ELSE ? END, updated_at = ? WHERE name = ?`,
+		state, providerID, providerID, formatTime(at), name)
+	if err != nil {
+		return fmt.Errorf("updating machine %s: %w", name, err)
+	}
+	return nil
+}
+
+// Machines lists the machines that are not retired, oldest first.
+func (s *Store) Machines(ctx context.Context) ([]Machine, error) {
+	return s.machines(ctx, `WHERE state != 'retired' ORDER BY created_at, name`)
+}
+
+func (s *Store) MachineNamed(ctx context.Context, name string) (Machine, bool, error) {
+	ms, err := s.machines(ctx, `WHERE name = ?`, name)
+	if err != nil || len(ms) == 0 {
+		return Machine{}, false, err
+	}
+	return ms[0], true, nil
+}
+
+func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Machine, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config_source, state, created_at, updated_at FROM machines `+where, args...)
+	if err != nil {
+		return nil, fmt.Errorf("reading machines: %w", err)
+	}
+	defer rows.Close()
+	machines := []Machine{}
+	for rows.Next() {
+		var m Machine
+		var created, updated string
+		if err := rows.Scan(&m.Name, &m.Provider, &m.Type, &m.ProviderID, &m.ConfigSource, &m.State, &created, &updated); err != nil {
+			return nil, fmt.Errorf("reading machines: %w", err)
+		}
+		if m.CreatedAt, err = parseTime(created); err != nil {
+			return nil, fmt.Errorf("reading machines: %w", err)
+		}
+		if m.UpdatedAt, err = parseTime(updated); err != nil {
+			return nil, fmt.Errorf("reading machines: %w", err)
+		}
+		machines = append(machines, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading machines: %w", err)
+	}
+	return machines, nil
+}
+
+// CountEvents counts the events of a kind, for example to number launches.
+func (s *Store) CountEvents(ctx context.Context, kind string) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE kind = ?`, kind).Scan(&n); err != nil {
+		return 0, fmt.Errorf("counting %s events: %w", kind, err)
+	}
+	return n, nil
+}
+
+// Streak counts how many events of kind came last for a provider and type
+// since the last event of kind reset, and when the newest of them was.
+func (s *Store) Streak(ctx context.Context, provider, typ, kind, reset string) (int, time.Time, error) {
+	events, err := s.query(ctx, `WHERE provider = ? AND type = ? AND kind IN (?, ?) ORDER BY id DESC`, provider, typ, kind, reset)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	n := 0
+	for _, e := range events {
+		if e.Kind == reset {
+			break
+		}
+		n++
+	}
+	if n == 0 {
+		return 0, time.Time{}, nil
+	}
+	return n, events[0].At, nil
 }
 
 func formatTime(t time.Time) string {

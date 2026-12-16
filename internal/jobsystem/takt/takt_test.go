@@ -132,3 +132,53 @@ func mustTime(t *testing.T, s string) time.Time {
 	}
 	return at
 }
+
+func TestEnlist_RunsTheJoinLineWithTheName(t *testing.T) {
+	a, err := takt.New(context.Background(), recorded(t, map[string]string{
+		"version --json":                "version.json",
+		"join-command --host 127.0.0.1": "join-command.txt",
+		"status --json":                 `{"machines": [{"name": "trireme-hans-r1", "state": "ready", "online": true}]}`,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ran []string
+	err = a.Enlist(context.Background(), "trireme-hans-r1", func(_ context.Context, script string) ([]byte, error) {
+		ran = append(ran, script)
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `sh -c "$(curl -fsSk https://127.0.0.1:7743/install)" takt-install --token tkj_secret --name trireme-hans-r1`
+	if len(ran) != 1 || ran[0] != want {
+		t.Errorf("ran %q, want %q", ran, want)
+	}
+}
+
+func TestEnlist_HidesTheTokenWhenTheJoinFails(t *testing.T) {
+	a, err := takt.New(context.Background(), recorded(t, map[string]string{
+		"version --json":                "version.json",
+		"join-command --host 127.0.0.1": "join-command.txt",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = a.Enlist(context.Background(), "trireme-hans-r1", func(context.Context, string) ([]byte, error) {
+		return []byte("+ takt-install --token tkj_secret\ncurl: (7) connection refused"), errors.New("exit status 1")
+	})
+	if err == nil || strings.Contains(err.Error(), "tkj_secret") || !strings.Contains(err.Error(), "connection refused") {
+		t.Errorf("error = %v", err)
+	}
+}
+
+func TestValidName(t *testing.T) {
+	for name, ok := range map[string]bool{
+		"trireme-hans-r1": true, "a": true, "local": false, "Trireme": false, "-a": false,
+		"a_b": false, strings.Repeat("a", 63): true, strings.Repeat("a", 64): false,
+	} {
+		if err := takt.ValidName(name); (err == nil) != ok {
+			t.Errorf("ValidName(%q) = %v, want ok %v", name, err, ok)
+		}
+	}
+}
