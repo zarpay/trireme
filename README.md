@@ -176,7 +176,7 @@ This writes `~/.config/systemd/user/trireme.service`, which runs `trireme serve`
 journalctl --user -u trireme -f
 ```
 
-The service gets the `PATH` of the shell you install it from, so it finds `takt` and `boat`. Flags after `--` go to `serve`, such as `trireme service install -- --dry-run`. Install again to change them, or after you upgrade Trireme: the unit runs the binary you installed it with. To set a variable such as `BOAT_API_KEY` or `TRIREME_MACHINES_MAX`, add a drop-in with `systemctl --user edit trireme`.
+When mise installed Trireme, the service runs it through mise, so it runs the new version after `mise upgrade`. Its `PATH` holds the folders where your shell finds `takt`, `boat`, `git` and `ssh`, and the system's folders. Flags after `--` go to `serve`, such as `trireme service install -- --dry-run`; install again to change them. To set a variable such as `BOAT_API_KEY` or `TRIREME_MACHINES_MAX`, add a drop-in with `systemctl --user edit trireme`.
 
 systemd stops user services when you log out. To keep Trireme running, run `loginctl enable-linger` once.
 

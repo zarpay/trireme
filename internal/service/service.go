@@ -36,13 +36,13 @@ func Command() Systemctl {
 	}
 }
 
-// Unit is a service that runs `Exec serve Args...` with PATH in its
-// environment.
+// Unit is a service that runs `Exec serve Args...` with Env, a list of
+// KEY=VALUE, in its environment.
 type Unit struct {
 	Name string
 	Exec string
 	Args []string
-	Path string
+	Env  []string
 }
 
 func (u Unit) File() string {
@@ -63,9 +63,10 @@ After=takt.service
 
 [Service]
 Type=simple
+WorkingDirectory=~
 `, marker, u.Name)
-	if u.Path != "" {
-		fmt.Fprintf(&b, "Environment=%s\n", quote("PATH="+u.Path))
+	for _, e := range u.Env {
+		fmt.Fprintf(&b, "Environment=%s\n", quote(e))
 	}
 	fmt.Fprintf(&b, `ExecStart=%s
 Restart=on-failure

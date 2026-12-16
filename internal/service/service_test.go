@@ -46,8 +46,8 @@ func TestUnit_File(t *testing.T) {
 	}{
 		{
 			"serve with the installer's PATH",
-			service.Unit{Name: "trireme", Exec: "/opt/trireme", Path: "/usr/bin:/home/you/.local/bin"},
-			[]string{"ExecStart=/opt/trireme serve\n", "Environment=PATH=/usr/bin:/home/you/.local/bin\n", "journalctl --user -u trireme", "WantedBy=default.target"},
+			service.Unit{Name: "trireme", Exec: "/opt/trireme", Env: []string{"PATH=/usr/bin:/home/you/.local/bin"}},
+			[]string{"ExecStart=/opt/trireme serve\n", "Environment=PATH=/usr/bin:/home/you/.local/bin\n", "journalctl --user -u trireme", "WorkingDirectory=~\n", "WantedBy=default.target"},
 		},
 		{
 			"serve flags after the command",
@@ -56,7 +56,7 @@ func TestUnit_File(t *testing.T) {
 		},
 		{
 			"quotes a path with a space and escapes what systemd expands",
-			service.Unit{Name: "trireme", Exec: "/home/a b/trireme", Path: "/x%y:$HOME"},
+			service.Unit{Name: "trireme", Exec: "/home/a b/trireme", Env: []string{"PATH=/x%y:$HOME"}},
 			[]string{`ExecStart="/home/a b/trireme" serve`, "Environment=PATH=/x%%y:$$HOME\n"},
 		},
 	}

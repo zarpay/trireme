@@ -3,7 +3,9 @@ package cli
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -32,17 +34,31 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 			if exe, err = filepath.EvalSymlinks(exe); err != nil {
 				return err
 			}
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
 			dir, err := service.Dir()
 			if err != nil {
 				return err
 			}
-			u := service.Unit{Name: name, Exec: exe, Args: args, Path: os.Getenv("PATH")}
-			path, err := service.Install(cmd.Context(), run, dir, u)
+			path, missing := service.SearchPath(exec.LookPath, home)
+			if len(missing) > 0 {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Note: %s is not on your PATH, so the service cannot run it.\n", strings.Join(missing, ", "))
+			}
+			env := []string{"PATH=" + path}
+			for _, k := range []string{"MISE_DATA_DIR", "MISE_CONFIG_DIR"} {
+				if v := os.Getenv(k); v != "" {
+					env = append(env, k+"="+v)
+				}
+			}
+			u := service.Unit{Name: name, Exec: service.Exec(exe, os.Getenv, home), Args: args, Env: env}
+			unitPath, err := service.Install(cmd.Context(), run, dir, u)
 			if err != nil {
 				return err
 			}
 			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "Installed %s and started it.\nIts log: journalctl --user -u %s -f\n", path, name)
+			fmt.Fprintf(out, "Installed %s and started it.\nIts log: journalctl --user -u %s -f\n", unitPath, name)
 			if !lingers() {
 				fmt.Fprintf(cmd.ErrOrStderr(), "Note: systemd stops it when you log out. To keep it running, run: loginctl enable-linger\n")
 			}
