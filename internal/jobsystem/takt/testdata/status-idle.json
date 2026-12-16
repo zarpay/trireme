@@ -1,0 +1,318 @@
+{
+  "coordinator_version": "0.1.2",
+  "machines": [
+    {
+      "name": "rocinante",
+      "hostname": "rocinante",
+      "coordinator": true,
+      "version": "0.1.2",
+      "power": {
+        "wakeable": false,
+        "can_suspend": true
+      },
+      "asleep_since": "0001-01-01T00:00:00Z",
+      "state": "ready",
+      "laptop": true,
+      "work_disk": {
+        "name": "disk",
+        "free_bytes": 154354688000,
+        "size_bytes": 981227360256,
+        "at": "2026-12-16T18:05:26.815726168+01:00"
+      },
+      "windows_vms": false,
+      "paused_since": "0001-01-01T00:00:00Z",
+      "shut_down_at": "0001-01-01T00:00:00Z",
+      "os": "linux",
+      "arch": "amd64",
+      "cores": 12,
+      "cpu_use_pct": 39.530988274706864,
+      "load_1": 19.49,
+      "mem_total_mb": 31393,
+      "mem_avail_mb": 17399,
+      "mem_psi": 0.02,
+      "gpus": [
+        {
+          "vendor": "amd",
+          "model": "AMD GPU 1002:15bf",
+          "driver": "amdgpu",
+          "target": "gfx1103",
+          "caps": [
+            "vulkan",
+            "opengl"
+          ],
+          "mem_mb": 512,
+          "mem_used_mb": 465,
+          "util_pct": 5,
+          "temp_c": 73,
+          "power_w": 28,
+          "util_known": true
+        }
+      ],
+      "free_disk_gb": 143,
+      "features": [
+        "linux",
+        "amd64",
+        "kvm",
+        "docker",
+        "ruby",
+        "go",
+        "node",
+        "postgres",
+        "chrome",
+        "browser",
+        "vulkan",
+        "opengl"
+      ],
+      "online": true,
+      "offline_since": "0001-01-01T00:00:00Z",
+      "last_probe_at": "2026-12-16T18:05:26.860075211+01:00",
+      "docker": {
+        "platform": "linux/amd64",
+        "cpus": 12,
+        "mem_mb": 31393,
+        "compose": true,
+        "cgroup_driver": "systemd"
+      },
+      "interactive_applied": true,
+      "reserved_cores": 2,
+      "reserved_mem_mb": 5632,
+      "running_jobs": 1,
+      "interactive_on": true,
+      "interactive_cores": 2,
+      "interactive_mem_mb": 4096,
+      "capabilities": [
+        {
+          "key": "windows_vms",
+          "label": "Windows VMs",
+          "on": false
+        },
+        {
+          "key": "macos_vms",
+          "label": "macOS VMs",
+          "on": false,
+          "why_not": "only on a Mac"
+        },
+        {
+          "key": "linux_vm",
+          "label": "Linux VM for containers",
+          "on": false,
+          "why_not": "only on a Mac or a Windows machine (this machine runs containers itself)"
+        }
+      ]
+    },
+    {
+      "name": "takt-2",
+      "hostname": "box-node-145f3bf61b1f706a",
+      "version": "0.1.2",
+      "system_service": true,
+      "power": {
+        "wakeable": false,
+        "can_suspend": false
+      },
+      "asleep_since": "0001-01-01T00:00:00Z",
+      "state": "offline",
+      "headless": true,
+      "work_disk": {
+        "name": "disk",
+        "free_bytes": 39607201792,
+        "size_bytes": 84204138496,
+        "at": "2026-12-15T12:04:42.30450196Z"
+      },
+      "windows_vms": false,
+      "paused_since": "0001-01-01T00:00:00Z",
+      "shut_down_at": "0001-01-01T00:00:00Z",
+      "os": "linux",
+      "arch": "amd64",
+      "cores": 4,
+      "cpu_use_pct": 1.240694789081886,
+      "load_1": 0.3,
+      "mem_total_mb": 7940,
+      "mem_avail_mb": 6702,
+      "mem_psi": 0,
+      "free_disk_gb": 36,
+      "features": [
+        "linux",
+        "amd64",
+        "kvm",
+        "docker",
+        "ruby",
+        "go",
+        "node",
+        "postgres",
+        "chrome",
+        "browser"
+      ],
+      "online": false,
+      "offline_since": "2026-12-15T14:13:51.509452729+01:00",
+      "last_probe_at": "2026-12-15T13:04:42.308289357+01:00",
+      "docker": {
+        "platform": "linux/amd64",
+        "cpus": 4,
+        "mem_mb": 7940,
+        "compose": true,
+        "cgroup_driver": "systemd"
+      },
+      "interactive_applied": false,
+      "reserved_cores": 0,
+      "reserved_mem_mb": 0,
+      "running_jobs": 0,
+      "sleep_why_not": "a cloud VM can't be woken by Wake-on-LAN",
+      "capabilities": [
+        {
+          "key": "windows_vms",
+          "label": "Windows VMs",
+          "on": false
+        },
+        {
+          "key": "macos_vms",
+          "label": "macOS VMs",
+          "on": false,
+          "why_not": "only on a Mac"
+        },
+        {
+          "key": "linux_vm",
+          "label": "Linux VM for containers",
+          "on": false,
+          "why_not": "only on a Mac or a Windows machine (this machine runs containers itself)"
+        }
+      ]
+    }
+  ],
+  "running": [
+    {
+      "id": "20261216-180209-8ab548d1",
+      "command": "'bash' '-c' 'scripts/lint.sh zarchspec && scripts/lint.sh lexis'",
+      "work_dir": "/home/user/Source/zar/worktrees/core-takt-lint-gems/backend",
+      "work_subdir": "backend",
+      "git_commit": "bb2ee99eb48474585b9504aa845ce4af5796487d",
+      "repo_id": "core-dce3309b",
+      "snapshot_ref": "refs/takt/snap-1797440527259145208",
+      "base_ref": "refs/takt/snap-1797440527259145208-base",
+      "base_branch": "main",
+      "prepare_cmd": "\"$(git rev-parse --show-toplevel)/backend/scripts/prepare-takt-job.sh\"",
+      "container": {
+        "source": ".devcontainer/core/devcontainer.json",
+        "project": "core-d6ca7a3c",
+        "compose": [
+          "backend/docker-compose.dev.yml",
+          ".devcontainer/core/compose.yml"
+        ],
+        "service": "web",
+        "run_services": [
+          "db",
+          "redis"
+        ],
+        "user": "rails",
+        "sidecar_mem_mb": 2048
+      },
+      "submitter_pid": 85492,
+      "project": "core",
+      "requested_by": "Claude Code (t2c1)",
+      "secret_names": [
+        "BUNDLE_RUBYGEMS__PKG__GITHUB__COM",
+        "GITHUB_PACKAGES_TOKEN"
+      ],
+      "kind": "lint-sh-zarchspe",
+      "family": "lint.sh",
+      "sized_from": "sized from 3 runs of similar lint.sh jobs",
+      "needs": {
+        "cores": 0,
+        "mem_mb": 0
+      },
+      "priority": 2,
+      "dedupe_key": "3450b2f7d387e8d5",
+      "timeout_sec": 3600,
+      "state": "running",
+      "machine": "rocinante",
+      "exit_code": 0,
+      "retries": 0,
+      "tried_at": "0001-01-01T00:00:00Z",
+      "reserved_mem_mb": 5632,
+      "reserved_cores": 2,
+      "ship_sec": 0.024630614,
+      "log_path": "/home/user/.local/state/takt/logs/20261216-180209-8ab548d1.log",
+      "created_at": "2026-12-16T18:02:09.754487938+01:00",
+      "started_at": "2026-12-16T18:02:10.253650906+01:00",
+      "ended_at": "0001-01-01T00:00:00Z",
+      "link_failed_since": "0001-01-01T00:00:00Z"
+    }
+  ],
+  "queued": null,
+  "recent": [
+    {
+      "id": "20261216-180209-8ab548d1",
+      "command": "'bash' '-c' 'scripts/lint.sh zarchspec && scripts/lint.sh lexis'",
+      "work_dir": "/home/user/Source/zar/worktrees/core-takt-lint-gems/backend",
+      "work_subdir": "backend",
+      "git_commit": "bb2ee99eb48474585b9504aa845ce4af5796487d",
+      "repo_id": "core-dce3309b",
+      "snapshot_ref": "refs/takt/snap-1797440527259145208",
+      "base_ref": "refs/takt/snap-1797440527259145208-base",
+      "base_branch": "main",
+      "prepare_cmd": "\"$(git rev-parse --show-toplevel)/backend/scripts/prepare-takt-job.sh\"",
+      "container": {
+        "source": ".devcontainer/core/devcontainer.json",
+        "project": "core-d6ca7a3c",
+        "compose": [
+          "backend/docker-compose.dev.yml",
+          ".devcontainer/core/compose.yml"
+        ],
+        "service": "web",
+        "run_services": [
+          "db",
+          "redis"
+        ],
+        "user": "rails",
+        "sidecar_mem_mb": 2048
+      },
+      "submitter_pid": 85492,
+      "project": "core",
+      "requested_by": "Claude Code (t2c1)",
+      "secret_names": [
+        "BUNDLE_RUBYGEMS__PKG__GITHUB__COM",
+        "GITHUB_PACKAGES_TOKEN"
+      ],
+      "kind": "lint-sh-zarchspe",
+      "family": "lint.sh",
+      "sized_from": "sized from 3 runs of similar lint.sh jobs",
+      "needs": {
+        "cores": 0,
+        "mem_mb": 0
+      },
+      "priority": 2,
+      "dedupe_key": "3450b2f7d387e8d5",
+      "timeout_sec": 3600,
+      "state": "running",
+      "machine": "rocinante",
+      "exit_code": 0,
+      "retries": 0,
+      "tried_at": "0001-01-01T00:00:00Z",
+      "reserved_mem_mb": 5632,
+      "reserved_cores": 2,
+      "ship_sec": 0.024630614,
+      "log_path": "/home/user/.local/state/takt/logs/20261216-180209-8ab548d1.log",
+      "created_at": "2026-12-16T18:02:09.754487938+01:00",
+      "started_at": "2026-12-16T18:02:10.253650906+01:00",
+      "ended_at": "0001-01-01T00:00:00Z",
+      "link_failed_since": "0001-01-01T00:00:00Z"
+    }
+  ],
+  "median_submit_sec": 65.055218048,
+  "p90_submit_sec": 341.26477038639985,
+  "waste_hours": {
+    "cancelled": 0.27474547933166665,
+    "infra": 0.06155247503694444
+  },
+  "dedupe_hits": 0,
+  "events": [
+    {
+      "id": 11,
+      "machine": "rocinante",
+      "kind": "disk",
+      "text": "freed 20 GB on rocinante to make room: Docker's shared build cache; not Takt's, left alone in its cache dir: said",
+      "at": "2026-12-16T18:05:05.622249946+01:00"
+    }
+  ],
+  "order": [],
+  "agents_taught": true
+}

@@ -1,0 +1,236 @@
+package pool
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/zarpay/trireme/internal/catalog"
+	"github.com/zarpay/trireme/internal/config"
+	"github.com/zarpay/trireme/internal/jobsystem"
+	"github.com/zarpay/trireme/internal/provider"
+	"github.com/zarpay/trireme/internal/state"
+)
+
+const (
+	KindStart        = "start"
+	KindPlanLaunch   = "plan-launch"
+	KindNoType       = "no-type"
+	KindPoolFull     = "pool-full"
+	KindCatalogStale = "catalog-stale"
+
+	catalogMaxAge     = 24 * time.Hour
+	catalogRetryAfter = time.Hour
+
+	// A machine's operating system and the job system's headroom take part
+	// of its memory, so work gets less than the type's nominal size.
+	usableMemoryShare = 0.9
+
+	// The job system does not always say that only room holds work (Takt
+	// says so only when several machines could run it), so other waiting
+	// work counts once it has had time to start.
+	unmetAfter = 10 * time.Second
+)
+
+type Options struct {
+	Jobs        jobsystem.Adapter
+	Providers   []provider.Provider
+	Store       *state.Store
+	Now         func() time.Time
+	ConfigPath  string
+	CatalogPath string
+	DryRun      bool
+}
+
+type Engine struct {
+	opts             Options
+	lastRefreshTried time.Time
+}
+
+type Result struct {
+	Pass     state.Pass
+	Recorded []state.Event
+}
+
+func New(opts Options) *Engine {
+	return &Engine{opts: opts}
+}
+
+func (e *Engine) Start(ctx context.Context, detail string) error {
+	return e.opts.Store.Record(ctx, state.Event{At: e.opts.Now(), Kind: KindStart, Detail: detail})
+}
+
+func (e *Engine) Pass(ctx context.Context) (Result, error) {
+	now := e.opts.Now()
+	cfg, err := config.Load(e.opts.ConfigPath)
+	if err != nil {
+		return Result{}, err
+	}
+	res := Result{Pass: state.Pass{At: now, DryRun: e.opts.DryRun, Waiting: []state.Waiting{}}}
+	cat, err := e.catalog(ctx, now, &res)
+	if err != nil {
+		return res, err
+	}
+	work, err := e.opts.Jobs.Work(ctx)
+	if err != nil {
+		return res, fmt.Errorf("reading waiting work: %w", err)
+	}
+	poolSize, err := e.opts.Store.PoolSize(ctx)
+	if err != nil {
+		return res, err
+	}
+
+	slices.SortStableFunc(work, func(a, b jobsystem.Work) int {
+		return a.WaitingSince.Compare(b.WaitingSince)
+	})
+	planned := 0
+	for _, w := range work {
+		waiting := state.Waiting{
+			Work:         w.ID,
+			Source:       w.Source,
+			Cores:        w.Requirements.Cores,
+			MemoryMB:     w.Requirements.MemoryMB,
+			Traits:       w.Requirements.Traits,
+			WaitingSince: w.WaitingSince,
+		}
+		if !w.WaitsForRoom && now.Sub(w.WaitingSince) < unmetAfter {
+			waiting.Outcome = "left to the job system for now"
+			res.Pass.Waiting = append(res.Pass.Waiting, waiting)
+			continue
+		}
+
+		needs := describeNeeds(w.Requirements)
+		noRoom := "job system: " + w.Reason
+		if w.Reason == "" {
+			noRoom = fmt.Sprintf("waited %s", now.Sub(w.WaitingSince).Round(time.Second))
+		}
+		event := state.Event{At: now, Work: w.ID}
+		t, prov, ok := cheapest(cat, w.Requirements)
+		switch {
+		case !ok:
+			event.Kind = KindNoType
+			event.Detail = fmt.Sprintf("needs %s; %s; no machine type in the catalogue fits", needs, noRoom)
+			waiting.Outcome = "fits no machine type"
+		case poolSize+planned >= cfg.Machines.Max:
+			event.Kind, event.Provider, event.Type = KindPoolFull, prov, t.Name
+			event.Detail = fmt.Sprintf("needs %s; %s; %s %s would fit, but the pool is full at machines.max = %d", needs, noRoom, prov, t.Name, cfg.Machines.Max)
+			waiting.Outcome = fmt.Sprintf("waits: the pool is full (machines.max = %d)", cfg.Machines.Max)
+		default:
+			planned++
+			event.Kind, event.Provider, event.Type = KindPlanLaunch, prov, t.Name
+			event.Detail = fmt.Sprintf("needs %s; %s; %s %s is the cheapest type that fits, at $%.3f/h", needs, noRoom, prov, t.Name, t.HourlyUSD)
+			waiting.Outcome = fmt.Sprintf("launch %s %s", prov, t.Name)
+			if e.opts.DryRun {
+				waiting.Outcome = "would " + waiting.Outcome
+			}
+		}
+		res.Pass.Waiting = append(res.Pass.Waiting, waiting)
+		recorded, err := e.recordIfChanged(ctx, event)
+		if err != nil {
+			return res, err
+		}
+		if recorded {
+			res.Recorded = append(res.Recorded, event)
+		}
+	}
+	if err := e.opts.Store.SavePass(ctx, res.Pass); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// recordIfChanged keeps the log to one line per decision: a pass runs every
+// few seconds and mostly repeats the last one.
+func (e *Engine) recordIfChanged(ctx context.Context, ev state.Event) (bool, error) {
+	last, ok, err := e.opts.Store.LastEventFor(ctx, ev.Work)
+	if err != nil {
+		return false, err
+	}
+	if ok && last.Kind == ev.Kind && last.Provider == ev.Provider && last.Type == ev.Type {
+		return false, nil
+	}
+	return true, e.opts.Store.Record(ctx, ev)
+}
+
+func (e *Engine) catalog(ctx context.Context, now time.Time, res *Result) (catalog.Catalog, error) {
+	cat, err := catalog.Load(e.opts.CatalogPath)
+	missing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !missing {
+		return catalog.Catalog{}, err
+	}
+	if !missing && now.Sub(cat.RefreshedAt) < catalogMaxAge {
+		return cat, nil
+	}
+	if !missing && now.Sub(e.lastRefreshTried) < catalogRetryAfter {
+		return cat, nil
+	}
+	e.lastRefreshTried = now
+	fresh, err := catalog.Refresh(ctx, e.opts.CatalogPath, e.opts.Providers, now)
+	if err == nil {
+		return fresh, nil
+	}
+	if missing {
+		return catalog.Catalog{}, fmt.Errorf("no catalogue, and refreshing it failed: %w", err)
+	}
+	ev := state.Event{At: now, Kind: KindCatalogStale, Detail: fmt.Sprintf("refreshing the catalogue failed: %v; kept the one from %s", err, cat.RefreshedAt.Format(time.RFC3339))}
+	if err := e.opts.Store.Record(ctx, ev); err != nil {
+		return catalog.Catalog{}, err
+	}
+	res.Recorded = append(res.Recorded, ev)
+	return cat, nil
+}
+
+func cheapest(cat catalog.Catalog, r jobsystem.Requirements) (provider.MachineType, string, bool) {
+	var best provider.MachineType
+	bestProvider := ""
+	for name, types := range cat.Providers {
+		for _, t := range types {
+			if !fits(t, r) {
+				continue
+			}
+			if bestProvider == "" || t.HourlyUSD < best.HourlyUSD || (t.HourlyUSD == best.HourlyUSD && name+t.Name < bestProvider+best.Name) {
+				best, bestProvider = t, name
+			}
+		}
+	}
+	return best, bestProvider, bestProvider != ""
+}
+
+func fits(t provider.MachineType, r jobsystem.Requirements) bool {
+	return t.Available &&
+		t.VCPU >= r.Cores &&
+		float64(t.MemoryGB)*1024*usableMemoryShare >= float64(r.MemoryMB) &&
+		hasTraits(t.Traits, r.Traits)
+}
+
+func hasTraits(have, want []string) bool {
+	for _, t := range want {
+		if !slices.Contains(have, t) {
+			return false
+		}
+	}
+	return true
+}
+
+func describeNeeds(r jobsystem.Requirements) string {
+	s := fmt.Sprintf("%s, %s memory", Cores(r.Cores), formatMB(r.MemoryMB))
+	if len(r.Traits) > 0 {
+		s += ", " + strings.Join(r.Traits, ", ")
+	}
+	return s
+}
+
+func Cores(n int) string {
+	if n == 1 {
+		return "1 core"
+	}
+	return fmt.Sprintf("%d cores", n)
+}
+
+func formatMB(mb int) string {
+	return fmt.Sprintf("%.1f GB", float64(mb)/1024)
+}

@@ -1,0 +1,117 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zarpay/trireme/internal/cli"
+)
+
+const taktStatus = `{
+  "queued": [{"id": "job-1", "work_dir": "/src/core", "created_at": "2026-12-16T11:59:00Z", "needs": {"cores": 2, "mem_mb": 6144},
+              "wait_reason": "waits for rocinante: 0 of 12 cores free, needs 2"}]
+}`
+
+func fakeTakt(version string) func(context.Context, ...string) ([]byte, error) {
+	return func(_ context.Context, args ...string) ([]byte, error) {
+		switch strings.Join(args, " ") {
+		case "version --json":
+			return []byte(`{"version": "` + version + `", "coordinator": {"version": "0.1.2"}}`), nil
+		case "status --json":
+			return []byte(taktStatus), nil
+		}
+		return nil, errors.New("unexpected takt call")
+	}
+}
+
+func (e *env) runWith(t *testing.T, ctx context.Context, version string, args ...string) (string, error) {
+	t.Helper()
+	return e.runTo(t, ctx, &bytes.Buffer{}, version, args...)
+}
+
+func (e *env) runTo(t *testing.T, ctx context.Context, out output, version string, args ...string) (string, error) {
+	t.Helper()
+	cmd := cli.New(e.client, func() time.Time { return noon }, fakeTakt(version))
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs(args)
+	err := cmd.ExecuteContext(ctx)
+	return out.String(), err
+}
+
+type output interface {
+	io.Writer
+	String() string
+}
+
+// stopAfterPass ends serve once it has printed its first decision.
+type stopAfterPass struct {
+	bytes.Buffer
+	cancel context.CancelFunc
+}
+
+func (s *stopAfterPass) Write(p []byte) (int, error) {
+	n, err := s.Buffer.Write(p)
+	if strings.Contains(s.String(), "would launch") {
+		s.cancel()
+	}
+	return n, err
+}
+
+func setupServe(t *testing.T) *env {
+	t.Helper()
+	e := setup(t, "[providers.boat]\n")
+	e.signIn(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	return e
+}
+
+func TestServe_RefusesWithoutDryRun(t *testing.T) {
+	e := setupServe(t)
+	_, err := e.runWith(t, context.Background(), "0.1.6", "serve")
+	if err == nil || !strings.Contains(err.Error(), "--dry-run") {
+		t.Errorf("error = %v", err)
+	}
+}
+
+func TestServe_RefusesAnUntestedTakt(t *testing.T) {
+	e := setupServe(t)
+	_, err := e.runWith(t, context.Background(), "9.9.9", "serve", "--dry-run")
+	if err == nil || !strings.Contains(err.Error(), "tested with takt 0.1.6") {
+		t.Errorf("error = %v", err)
+	}
+}
+
+func TestStatus_ShowsWhatServeDecided(t *testing.T) {
+	e := setupServe(t)
+	out, err := e.runWith(t, context.Background(), "0.1.6", "status")
+	if err != nil || !strings.Contains(out, "has not run yet") {
+		t.Fatalf("status before serve = %q, %v", out, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	served := &stopAfterPass{cancel: cancel}
+	out, err = e.runTo(t, ctx, served, "0.1.6", "serve", "--dry-run", "--every", "1h")
+	if err != nil {
+		t.Fatalf("serve: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "would launch boat default for job-1") {
+		t.Errorf("serve printed %q", out)
+	}
+
+	out, err = e.runWith(t, context.Background(), "0.1.6", "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"job-1", "would launch boat default", "job system: waits for rocinante: 0 of 12 cores free", "started: dry run against takt 0.1.6"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status lacks %q:\n%s", want, out)
+		}
+	}
+}

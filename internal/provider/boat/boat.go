@@ -108,6 +108,7 @@ func (p *Provider) MachineTypes(ctx context.Context) ([]provider.MachineType, er
 			VCPU:      s.vcpu,
 			MemoryGB:  s.memoryGB,
 			HourlyUSD: l.OveragePrices.VMHourDollars * s.listPrice / base.listPrice,
+			Traits:    []string{"linux", "amd64"},
 			Available: mt.Available,
 		}
 		if mt.Reason != nil {

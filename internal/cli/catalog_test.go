@@ -122,7 +122,7 @@ func (e *env) signIn(t *testing.T) string {
 
 func (e *env) run(t *testing.T, at time.Time) (string, error) {
 	t.Helper()
-	cmd := cli.New(e.client, func() time.Time { return at })
+	cmd := cli.New(e.client, func() time.Time { return at }, nil)
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)

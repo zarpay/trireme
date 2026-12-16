@@ -14,7 +14,7 @@ When jobs wait in [Takt](https://github.com/crmne/takt) and none of your machine
 
 [Boat](https://boat.dev) is the first cloud provider.
 
-Trireme is at an early stage. Today it builds the catalogue: the machine types each provider offers, with their size, price and whether your plan allows them.
+Trireme is at an early stage. Today it builds the catalogue: the machine types each provider offers, with their size, price and whether your plan allows them. It also watches Takt and says which machine it would launch for work that waits, but it does not launch machines yet.
 
 ## Install
 
@@ -35,6 +35,13 @@ Set `org` to use an organization's Boat account instead of your active one:
 org = "ZAR"
 ```
 
+Trireme launches at most 3 machines. Set `machines.max` to change that:
+
+```toml
+[machines]
+max = 5
+```
+
 Trireme signs in to Boat as you. It reads the sign-in of the `boat` CLI (run `boat login` once), or `BOAT_API_KEY` if it is set. It never writes Boat's own config.
 
 ## Usage
@@ -53,6 +60,28 @@ boat  xlarge   16 vCPU  32 GB  $0.200/h  not available: needs the $100/month pla
 ```
 
 If a refresh fails, Trireme keeps the last good catalogue and tells you what failed.
+
+```sh
+trireme serve --dry-run
+```
+
+This reads Takt's waiting work every 5 seconds. Work that Takt says waits only for room, or that has waited 10 seconds, needs a new machine. For that work, Trireme picks the cheapest machine type that fits it and records what it would launch. It launches nothing. Without `--dry-run`, `serve` refuses to start for now. It needs a tested version of Takt (0.1.6, with a 0.1.2 coordinator) and says so if yours differs.
+
+```sh
+trireme status
+```
+
+This shows the waiting work and the last decisions:
+
+```
+Waiting work (last pass at 18:16:38, dry run):
+
+WORK                      NEEDS             WAITING  SOURCE              OUTCOME
+20261216-181937-57e247ae  0 cores, 12.0 GB  18s      /home/you/src/core  would launch boat large
+20261216-181940-fc0ba7e4  0 cores, 26.0 GB  15s      /home/you/src/core  fits no machine type
+```
+
+Trireme keeps its records in `~/.local/state/trireme/trireme.db`, so decisions survive a restart.
 
 ## Development
 

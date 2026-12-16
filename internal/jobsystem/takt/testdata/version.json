@@ -1,0 +1,10 @@
+{
+  "version": "0.1.6",
+  "date": "2026-12-13",
+  "os": "linux",
+  "arch": "amd64",
+  "coordinator": {
+    "version": "0.1.2",
+    "machine": "rocinante"
+  }
+}

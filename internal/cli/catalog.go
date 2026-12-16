@@ -51,22 +51,30 @@ func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
 }
 
 func refresh(ctx context.Context, d deps, path string) (catalog.Catalog, error) {
-	cfg, err := config.Load(config.UserPath())
+	providers, err := configuredProviders(d)
 	if err != nil {
 		return catalog.Catalog{}, err
+	}
+	return catalog.Refresh(ctx, path, providers, d.now())
+}
+
+func configuredProviders(d deps) ([]provider.Provider, error) {
+	cfg, err := config.Load(config.UserPath())
+	if err != nil {
+		return nil, err
 	}
 	providers := []provider.Provider{}
 	if b := cfg.Providers.Boat; b != nil {
 		token, err := boat.Token(config.Home())
 		if err != nil {
-			return catalog.Catalog{}, fmt.Errorf("boat: %w", err)
+			return nil, fmt.Errorf("boat: %w", err)
 		}
 		providers = append(providers, boat.New(b.Org, token, d.client))
 	}
 	if len(providers) == 0 {
-		return catalog.Catalog{}, fmt.Errorf("no providers in %s: add a [providers.boat] section", config.UserPath())
+		return nil, fmt.Errorf("no providers in %s: add a [providers.boat] section", config.UserPath())
 	}
-	return catalog.Refresh(ctx, path, providers, d.now())
+	return providers, nil
 }
 
 func lastGood(path string) string {

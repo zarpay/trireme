@@ -1,0 +1,116 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/zarpay/trireme/internal/config"
+	"github.com/zarpay/trireme/internal/pool"
+	"github.com/zarpay/trireme/internal/state"
+)
+
+const recentDecisions = 10
+
+func statusCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "status",
+		Short: "Show the waiting work and the last decisions",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return status(cmd.Context(), cmd.OutOrStdout())
+		},
+	}
+}
+
+func status(ctx context.Context, out io.Writer) error {
+	path := config.StatePath("trireme.db")
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintln(out, "Trireme has not run yet. Start it with: trireme serve --dry-run")
+		return nil
+	}
+	store, err := state.Open(path)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	pass, ok, err := store.LastPass(ctx)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !ok:
+		fmt.Fprintln(out, "No pass yet.")
+	case len(pass.Waiting) == 0:
+		fmt.Fprintf(out, "No work waits (%s).\n", passLabel(pass))
+	default:
+		fmt.Fprintf(out, "Waiting work (%s):\n\n", passLabel(pass))
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "WORK\tNEEDS\tWAITING\tSOURCE\tOUTCOME")
+		for _, item := range pass.Waiting {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", item.Work, needs(item), pass.At.Sub(item.WaitingSince).Round(time.Second), item.Source, item.Outcome)
+		}
+		if err := w.Flush(); err != nil {
+			return err
+		}
+	}
+
+	events, err := store.RecentEvents(ctx, recentDecisions)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "\nLast decisions:")
+	if len(events) == 0 {
+		fmt.Fprintln(out, "\nNone yet.")
+		return nil
+	}
+	fmt.Fprintln(out)
+	for _, ev := range events {
+		fmt.Fprintln(out, describeEvent(ev, pass.DryRun))
+	}
+	return nil
+}
+
+func passLabel(p state.Pass) string {
+	label := "last pass at " + p.At.Local().Format("15:04:05")
+	if p.DryRun {
+		label += ", dry run"
+	}
+	return label
+}
+
+func needs(w state.Waiting) string {
+	s := fmt.Sprintf("%s, %.1f GB", pool.Cores(w.Cores), float64(w.MemoryMB)/1024)
+	if len(w.Traits) > 0 {
+		s += ", " + strings.Join(w.Traits, ", ")
+	}
+	return s
+}
+
+func describeEvent(ev state.Event, dryRun bool) string {
+	at := ev.At.Local().Format("2006-01-02 15:04:05")
+	switch ev.Kind {
+	case pool.KindPlanLaunch:
+		verb := "launch"
+		if dryRun {
+			verb = "would launch"
+		}
+		return fmt.Sprintf("%s  %s %s %s for %s: %s", at, verb, ev.Provider, ev.Type, ev.Work, ev.Detail)
+	case pool.KindPoolFull:
+		return fmt.Sprintf("%s  %s waits, the pool is full: %s", at, ev.Work, ev.Detail)
+	case pool.KindNoType:
+		return fmt.Sprintf("%s  %s fits no machine type: %s", at, ev.Work, ev.Detail)
+	case pool.KindStart:
+		return fmt.Sprintf("%s  started: %s", at, ev.Detail)
+	}
+	return fmt.Sprintf("%s  %s: %s", at, ev.Kind, ev.Detail)
+}

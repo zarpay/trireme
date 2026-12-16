@@ -11,8 +11,15 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
+const DefaultMaxMachines = 3
+
 type Config struct {
 	Providers Providers `toml:"providers"`
+	Machines  Machines  `toml:"machines"`
+}
+
+type Machines struct {
+	Max int `toml:"max"`
 }
 
 type Providers struct {
@@ -35,8 +42,12 @@ func CachePath(name string) string {
 	return filepath.Join(xdgDir("XDG_CACHE_HOME", ".cache"), "trireme", name)
 }
 
+func StatePath(name string) string {
+	return filepath.Join(xdgDir("XDG_STATE_HOME", filepath.Join(".local", "state")), "trireme", name)
+}
+
 func Load(path string) (Config, error) {
-	var c Config
+	c := Config{Machines: Machines{Max: DefaultMaxMachines}}
 	meta, err := toml.DecodeFile(path, &c)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Config{}, fmt.Errorf("no config at %s: add a [providers.boat] section", path)
@@ -50,6 +61,9 @@ func Load(path string) (Config, error) {
 			keys = append(keys, k.String())
 		}
 		return Config{}, fmt.Errorf("reading %s: unknown settings %s", path, strings.Join(keys, ", "))
+	}
+	if c.Machines.Max < 0 {
+		return Config{}, fmt.Errorf("reading %s: machines.max is %d, it must be 0 or more", path, c.Machines.Max)
 	}
 	return c, nil
 }
