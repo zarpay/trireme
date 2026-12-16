@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/jobsystem"
 	"github.com/zarpay/trireme/internal/pool"
 	"github.com/zarpay/trireme/internal/provider"
@@ -36,6 +37,8 @@ type world struct {
 	store    *state.Store
 	engine   *pool.Engine
 	rands    int
+	// env is the environment Trireme runs in.
+	env []string
 }
 
 // newWorld plans in a dry run.
@@ -84,11 +87,15 @@ func (w *world) restart() {
 	w.t.Cleanup(func() { store.Close() })
 	w.store = store
 	w.engine = pool.New(pool.Options{
-		Jobs:        w.jobs,
-		Providers:   []provider.Provider{w.provider},
-		Store:       store,
-		Now:         w.time,
-		ConfigPath:  w.path("config.toml"),
+		Jobs:      w.jobs,
+		Providers: []provider.Provider{w.provider},
+		Store:     store,
+		Now:       w.time,
+		Config: config.Layers{
+			System: w.path("system.toml"),
+			User:   w.path("config.toml"),
+			Env:    func() []string { return w.env },
+		},
 		CatalogPath: w.path("catalog.json"),
 		DryRun:      w.dryRun,
 		User:        "Hans",

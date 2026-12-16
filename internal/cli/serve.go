@@ -66,7 +66,7 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 		Providers:   providers,
 		Store:       store,
 		Now:         d.now,
-		ConfigPath:  config.UserPath(),
+		Config:      config.Default(),
 		CatalogPath: config.CachePath("catalog.json"),
 		DryRun:      dryRun,
 		User:        o.user,

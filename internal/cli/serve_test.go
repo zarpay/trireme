@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/zarpay/trireme/internal/cli"
+	"github.com/zarpay/trireme/internal/config"
+	"github.com/zarpay/trireme/internal/state"
 )
 
 const taktStatus = `{
@@ -123,5 +125,38 @@ func TestStatus_ShowsWhatServeDecided(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("status lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestLogs_PrintsAMachinesProvisioningOutput(t *testing.T) {
+	e := setupServe(t)
+	if _, err := e.runWith(t, context.Background(), "0.1.6", "logs", "trireme-you-x3k"); err == nil || !strings.Contains(err.Error(), "has not run yet") {
+		t.Fatalf("logs before serve: %v", err)
+	}
+
+	store, err := state.Open(config.StatePath("trireme.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.SaveProvisionLog(context.Background(), state.ProvisionLog{
+		Machine: "trireme-you-x3k", StartedAt: noon, EndedAt: noon.Add(12 * time.Second),
+		Error: "exit status 1", Output: []byte("cloning the mirror\nno space left\n"),
+	})
+	store.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := e.runWith(t, context.Background(), "0.1.6", "logs", "trireme-you-x3k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"took 12s and failed: exit status 1", "cloning the mirror\nno space left\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("logs lacks %q:\n%s", want, out)
+		}
+	}
+	if _, err := e.runWith(t, context.Background(), "0.1.6", "logs", "trireme-you-other"); err == nil || !strings.Contains(err.Error(), "has no provisioning log") {
+		t.Errorf("logs of an unknown machine: %v", err)
 	}
 }

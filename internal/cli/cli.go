@@ -23,6 +23,6 @@ func New(client *http.Client, now func() time.Time, runTakt takt.Runner) *cobra.
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(catalogCmd(d), serveCmd(d), statusCmd(), machinesCmd(d))
+	root.AddCommand(catalogCmd(d), serveCmd(d), statusCmd(), machinesCmd(d), logsCmd())
 	return root
 }

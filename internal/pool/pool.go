@@ -29,6 +29,7 @@ const (
 	KindEnlisted     = "enlisted"
 	KindFailed       = "failed"
 	KindDeleted      = "deleted"
+	KindConfigError  = "config-error"
 
 	catalogMaxAge     = 24 * time.Hour
 	catalogRetryAfter = time.Hour
@@ -48,7 +49,7 @@ type Options struct {
 	Providers   []provider.Provider
 	Store       *state.Store
 	Now         func() time.Time
-	ConfigPath  string
+	Config      config.Layers
 	CatalogPath string
 	DryRun      bool
 	// User and Host name this Trireme. Its machines carry them as labels,
@@ -103,8 +104,7 @@ func (e *Engine) Wait() {
 
 func (e *Engine) Pass(ctx context.Context) (Result, error) {
 	now := e.opts.Now()
-	cfg, err := config.Load(e.opts.ConfigPath)
-	if err != nil {
+	if _, err := e.opts.Config.Resolve(""); err != nil {
 		return Result{}, err
 	}
 	res := Result{Pass: state.Pass{At: now, DryRun: e.opts.DryRun, Waiting: []state.Waiting{}}}
@@ -129,7 +129,8 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	launcher := &launcher{engine: e, cfg: cfg, now: now}
+	launcher := &launcher{engine: e, now: now}
+	configs := map[string]configResult{}
 
 	slices.SortStableFunc(work, func(a, b jobsystem.Work) int {
 		return a.WaitingSince.Compare(b.WaitingSince)
@@ -156,15 +157,29 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 			noRoom = fmt.Sprintf("waited %s", now.Sub(w.WaitingSince).Round(time.Second))
 		}
 		event := state.Event{At: now, Work: w.ID}
-		t, prov, ok := cheapest(cat, w.Requirements)
+		cfg, err := e.resolve(configs, w.Source)
+		if err != nil {
+			event.Kind = KindConfigError
+			event.Detail = fmt.Sprintf("needs %s; %s; its config is broken: %v", needs, noRoom, err)
+			waiting.Outcome = fmt.Sprintf("waits: config: %v", err)
+			res.Pass.Waiting = append(res.Pass.Waiting, waiting)
+			if err := e.recordUnlessRepeated(ctx, event, &res); err != nil {
+				return res, err
+			}
+			continue
+		}
+		t, prov, ok := cheapest(cat, cfg, w.Requirements)
 		var until time.Time
+		var machine config.Machine
 		if ok {
-			if until, err = e.backoffUntil(ctx, prov, t.Name); err != nil {
+			machine, _ = cfg.Machine(prov)
+			event.Config = machine.Key()
+			if until, err = e.backoffUntil(ctx, prov, t.Name, event.Config); err != nil {
 				return res, err
 			}
 		}
 		launched := false
-		switch m, covered := coming.claim(w.Requirements); {
+		switch m, covered := coming.claim(w.Requirements, event.Config); {
 		case covered:
 			event.Kind, event.Provider, event.Type, event.Machine = KindCovered, m.Provider, m.Type, m.Name
 			event.Detail = fmt.Sprintf("needs %s; %s; %s %s, which is %s, will take it", needs, noRoom, m.Provider, m.Name, m.State)
@@ -190,7 +205,7 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 				waiting.Outcome = "would " + waiting.Outcome
 				break
 			}
-			name, err := launcher.name(ctx, prov, t.Name)
+			name, err := launcher.name(ctx, cfg, prov, t.Name)
 			var refused *nameRefusedError
 			if errors.As(err, &refused) {
 				event.Kind = KindNameRefused
@@ -208,24 +223,47 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 		}
 		res.Pass.Waiting = append(res.Pass.Waiting, waiting)
 		if launched {
-			if err := launcher.start(ctx, event); err != nil {
+			if err := launcher.start(ctx, event, machine, cfg.Source()); err != nil {
 				return res, err
 			}
 			res.Recorded = append(res.Recorded, event)
 			continue
 		}
-		recorded, err := e.recordIfChanged(ctx, event)
-		if err != nil {
+		if err := e.recordUnlessRepeated(ctx, event, &res); err != nil {
 			return res, err
-		}
-		if recorded {
-			res.Recorded = append(res.Recorded, event)
 		}
 	}
 	if err := e.opts.Store.SavePass(ctx, res.Pass); err != nil {
 		return res, err
 	}
 	return res, nil
+}
+
+type configResult struct {
+	cfg config.Config
+	err error
+}
+
+// resolve gives the config for work from workDir, once per pass for each
+// folder.
+func (e *Engine) resolve(cache map[string]configResult, workDir string) (config.Config, error) {
+	r, ok := cache[workDir]
+	if !ok {
+		r.cfg, r.err = e.opts.Config.Resolve(workDir)
+		cache[workDir] = r
+	}
+	return r.cfg, r.err
+}
+
+func (e *Engine) recordUnlessRepeated(ctx context.Context, ev state.Event, res *Result) error {
+	recorded, err := e.recordIfChanged(ctx, ev)
+	if err != nil {
+		return err
+	}
+	if recorded {
+		res.Recorded = append(res.Recorded, ev)
+	}
+	return nil
 }
 
 // recordIfChanged keeps the log to one line per decision: a pass runs every
@@ -235,7 +273,7 @@ func (e *Engine) recordIfChanged(ctx context.Context, ev state.Event) (bool, err
 	if err != nil {
 		return false, err
 	}
-	if ok && last.Kind == ev.Kind && last.Provider == ev.Provider && last.Type == ev.Type && last.Machine == ev.Machine {
+	if ok && last.Kind == ev.Kind && last.Provider == ev.Provider && last.Type == ev.Type && last.Machine == ev.Machine && last.Config == ev.Config && (ev.Kind != KindConfigError || last.Detail == ev.Detail) {
 		return false, nil
 	}
 	return true, e.opts.Store.Record(ctx, ev)
@@ -269,10 +307,14 @@ func (e *Engine) catalog(ctx context.Context, now time.Time, res *Result) (catal
 	return cat, nil
 }
 
-func cheapest(cat catalog.Catalog, r jobsystem.Requirements) (provider.MachineType, string, bool) {
+// cheapest picks the cheapest type that fits, among the providers cfg has.
+func cheapest(cat catalog.Catalog, cfg config.Config, r jobsystem.Requirements) (provider.MachineType, string, bool) {
 	var best provider.MachineType
 	bestProvider := ""
 	for name, types := range cat.Providers {
+		if _, ok := cfg.Machine(name); !ok {
+			continue
+		}
 		for _, t := range types {
 			if !fits(t, r) {
 				continue

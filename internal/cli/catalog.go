@@ -79,7 +79,7 @@ func currentOwner() (owner, error) {
 }
 
 func configuredProviders(d deps, o owner, log io.Writer) ([]provider.Provider, error) {
-	cfg, err := config.Load(config.UserPath())
+	cfg, err := config.Default().Resolve("")
 	if err != nil {
 		return nil, err
 	}

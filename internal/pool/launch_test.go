@@ -137,11 +137,6 @@ func TestLaunch_RefusesNamesThatExist(t *testing.T) {
 			want:   "",
 		},
 		{
-			name:   "an unknown value",
-			config: "[machines]\nname = \"trireme-{{owner}}\"\n",
-			want:   "",
-		},
-		{
 			name:   "from the values",
 			config: "[machines]\nname = \"{{provider}}-{{type}}-{{host}}-{{seq}}\"\n",
 			want:   "boat-small-box-1",

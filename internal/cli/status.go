@@ -113,12 +113,14 @@ func describeEvent(ev state.Event, dryRun bool) string {
 		return fmt.Sprintf("%s  %s waits, %s %s backs off: %s", at, ev.Work, ev.Provider, ev.Type, ev.Detail)
 	case pool.KindNameRefused:
 		return fmt.Sprintf("%s  %s waits, no free machine name: %s", at, ev.Work, ev.Detail)
-	case pool.KindEnlisted, pool.KindFailed, pool.KindDeleted, pool.KindDeleteFailed:
+	case pool.KindEnlisted, pool.KindProvisioned, pool.KindFailed, pool.KindDeleted, pool.KindDeleteFailed:
 		return fmt.Sprintf("%s  %s %s: %s", at, ev.Machine, ev.Kind, ev.Detail)
 	case pool.KindPoolFull:
 		return fmt.Sprintf("%s  %s waits, the pool is full: %s", at, ev.Work, ev.Detail)
 	case pool.KindNoType:
 		return fmt.Sprintf("%s  %s fits no machine type: %s", at, ev.Work, ev.Detail)
+	case pool.KindConfigError:
+		return fmt.Sprintf("%s  %s waits, its config is broken: %s", at, ev.Work, ev.Detail)
 	case pool.KindStart:
 		return fmt.Sprintf("%s  started: %s", at, ev.Detail)
 	}

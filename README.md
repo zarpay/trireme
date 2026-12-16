@@ -58,6 +58,62 @@ Set `environment` to start Boat machines in a [Boat environment](https://docs.bo
 environment = "takt"
 ```
 
+### Layers
+
+Like [mise](https://mise.jdx.dev/configuration.html), Trireme reads config in layers, and a deeper layer wins:
+
+1. `/etc/trireme/config.toml`
+2. `~/.config/trireme/config.toml` (or `$XDG_CONFIG_HOME/trireme/config.toml`)
+3. `trireme.toml` and `trireme.local.toml` in the folder a job was submitted from and every folder above it. An inner folder wins over an outer one, and `trireme.local.toml` wins over the `trireme.toml` beside it. Commit `trireme.toml` with the project; keep `trireme.local.toml` out of git for your own changes.
+4. `TRIREME_*` variables in Trireme's environment
+
+Trireme reads the layers again for each waiting job, from the folder Takt says the job came from. A job from a folder without a `trireme.toml`, or from another host, gets the first two layers and the variables. Layers merge one setting at a time: a project that sets only `image` keeps your `provision`.
+
+`org` and `environment` are your account settings: set them in the first two layers or in variables, not in a project.
+
+| Variable | Setting |
+| --- | --- |
+| `TRIREME_MACHINES_MAX` | `machines.max` |
+| `TRIREME_MACHINES_NAME` | `machines.name` |
+| `TRIREME_PROVIDERS_BOAT_ORG` | `providers.boat.org` |
+| `TRIREME_PROVIDERS_BOAT_ENVIRONMENT` | `providers.boat.environment` |
+| `TRIREME_PROVIDERS_BOAT_IMAGE` | `providers.boat.image` |
+| `TRIREME_PROVIDERS_BOAT_PROVISION` | `providers.boat.provision` |
+
+### Image and provisioning
+
+A project can say what its machines need. `image` is the Boat snapshot a machine launches from; without it, Trireme uses Boat's base image. `provision` is a script that runs on the machine after it launches and before it joins Takt:
+
+```toml
+[providers.boat]
+image = "devbox-core-takt"
+provision = """
+# {{config_root}} is the project's folder on your machine, such as /home/you/src/core
+setup-mirror --name "$(basename {{config_root}})"
+echo "{{machine.name}} is ready"
+"""
+```
+
+Trireme launches machines for the config of the work that needs them. A machine on its way counts only for work with the same image and script. Takt may still run any job on any machine: a job on a machine without its project's image runs, only slower.
+
+If the script fails, Trireme deletes the machine at once and backs off that provider, type and config, as for a failed launch. It keeps what the script printed, so you can read it after the machine is gone:
+
+```sh
+trireme logs trireme-you-x3k
+```
+
+### Templates
+
+Config values can use templates, as in [mise](https://mise.jdx.dev/templates.html):
+
+- `{{config_root}}`: the folder of the file that set the value
+- `{{env.NAME}}`: the variable `NAME` in Trireme's environment
+- `{{machine.name}}`, `{{machine.provider}}`, `{{machine.type}}`: the machine being launched, in `image` and `provision` only
+
+Trireme refuses a template it does not know, or a variable that is not set, and names the file. A job whose project config it refuses waits, and `trireme status` says why. Text such as `{{.Names}}` for `docker --format` is not a template and stays as it is.
+
+### Sign-in
+
 Trireme signs in to Boat as you. It reads the sign-in of the `boat` CLI (run `boat login` once), or `BOAT_API_KEY` if it is set. It never writes Boat's own config. It also needs the `boat` CLI, on your `PATH` or in `~/.ascii/bin`, for SSH and for the forward that connects each machine to Takt, which Boat's API does not offer.
 
 ## Usage
@@ -87,9 +143,9 @@ This reads Takt's waiting work every 5 seconds. Work that Takt says waits only f
 trireme serve
 ```
 
-Without `--dry-run`, Trireme launches the machine. It starts it from Boat's base image and labels it with `trireme.user` and `trireme.host`. It runs `boat forward --reverse` for the machine, so the machine reaches the coordinator on port 7743 with no tailnet and no open port, and starts the forward again when it exits or when the machine stops reaching the coordinator through it. Then it runs Takt's join line on the machine, and the waiting work runs there. While a machine launches and joins, Trireme counts it for the work it was launched for, so the work gets one machine, not one per pass.
+Without `--dry-run`, Trireme launches the machine. It starts it from the configured image and labels it with `trireme.user` and `trireme.host`. It runs `boat forward --reverse` for the machine, so the machine reaches the coordinator on port 7743 with no tailnet and no open port, and starts the forward again when it exits or when the machine stops reaching the coordinator through it. It runs the provisioning script, if there is one. Then it runs Takt's join line on the machine, and the waiting work runs there. While a machine launches and joins, Trireme counts it for the work it was launched for, so the work gets one machine, not one per pass.
 
-If a launch or a join fails, Trireme takes the machine out of Takt and deletes it at once. It then waits before it tries that provider and type again: 1 minute after the first failure, then 2, 4 and so on, up to 30 minutes. A machine that joins resets the wait.
+If a launch, the provisioning or a join fails, Trireme takes the machine out of Takt and deletes it at once. It then waits before it tries that provider and type again: 1 minute after the first failure, then 2, 4 and so on, up to 30 minutes. A machine that joins resets the wait. The wait is for each provider, type and config, so one project's broken script does not hold another project's work.
 
 Trireme acts only on machines with its own `trireme.user` and `trireme.host` labels. When it starts again, it connects its ready machines again and deletes those it left halfway through a launch.
 
@@ -118,7 +174,13 @@ WORK                      NEEDS             WAITING  SOURCE              OUTCOME
 20261216-181940-fc0ba7e4  0 cores, 26.0 GB  15s      /home/you/src/core  fits no machine type
 ```
 
-Trireme keeps its records in `~/.local/state/trireme/trireme.db`, so decisions survive a restart.
+```sh
+trireme logs <machine>
+```
+
+This prints what the machine's provisioning script printed, and whether it succeeded.
+
+Trireme keeps its records in `~/.local/state/trireme/trireme.db`, so decisions survive a restart. The provisioning logs are there too, so they stay readable after their machine is deleted.
 
 ## Development
 

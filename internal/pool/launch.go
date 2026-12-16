@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 const (
 	KindLaunch       = "launch"
+	KindProvisioned  = "provisioned"
 	KindDeleteFailed = "delete-failed"
 
 	backoffBase = time.Minute
@@ -52,7 +54,7 @@ func (e *Engine) coming(ctx context.Context, now time.Time, cat catalog.Catalog)
 	in := &incoming{}
 	for _, r := range records {
 		switch {
-		case r.State == state.MachineLaunching, r.State == state.MachineEnlisting:
+		case r.State == state.MachineLaunching, r.State == state.MachineProvisioning, r.State == state.MachineEnlisting:
 		case r.State == state.MachineReady && now.Sub(r.UpdatedAt) < settleAfterEnlist:
 		default:
 			continue
@@ -69,12 +71,13 @@ func (e *Engine) coming(ctx context.Context, now time.Time, cat catalog.Catalog)
 	return in, nil
 }
 
-// claim gives r a coming machine. A machine of a type the catalogue no
-// longer lists fits anything, so that no work gets a second machine.
-func (in *incoming) claim(r jobsystem.Requirements) (state.Machine, bool) {
+// claim gives r a coming machine of the machine config key. A machine of a
+// type the catalogue no longer lists fits anything, so that no work gets a
+// second machine.
+func (in *incoming) claim(r jobsystem.Requirements, key string) (state.Machine, bool) {
 	for i := range in.machines {
 		m := &in.machines[i]
-		if m.claimed || (m.known && !fits(m.size, r)) {
+		if m.claimed || m.Config != key || (m.known && !fits(m.size, r)) {
 			continue
 		}
 		m.claimed = true
@@ -83,8 +86,8 @@ func (in *incoming) claim(r jobsystem.Requirements) (state.Machine, bool) {
 	return state.Machine{}, false
 }
 
-func (e *Engine) backoffUntil(ctx context.Context, prov, typ string) (time.Time, error) {
-	n, last, err := e.opts.Store.Streak(ctx, prov, typ, KindFailed, KindEnlisted)
+func (e *Engine) backoffUntil(ctx context.Context, prov, typ, key string) (time.Time, error) {
+	n, last, err := e.opts.Store.Streak(ctx, prov, typ, key, KindFailed, KindEnlisted)
 	if err != nil || n == 0 {
 		return time.Time{}, err
 	}
@@ -98,14 +101,13 @@ func (e *nameRefusedError) Error() string { return e.reason }
 // launcher starts the launches of one pass.
 type launcher struct {
 	engine   *Engine
-	cfg      config.Config
 	now      time.Time
 	workers  []jobsystem.Worker
 	loaded   bool
 	reserved []string
 }
 
-func (l *launcher) name(ctx context.Context, prov, typ string) (string, error) {
+func (l *launcher) name(ctx context.Context, cfg config.Config, prov, typ string) (string, error) {
 	e := l.engine
 	p, err := e.provider(prov)
 	if err != nil {
@@ -132,7 +134,7 @@ func (l *launcher) name(ctx context.Context, prov, typ string) (string, error) {
 	reasons := []string{}
 	for range nameTries {
 		values.rand = e.opts.Rand()
-		name, err := renderName(l.cfg.Machines.Name, values)
+		name, err := renderName(cfg.Machines.Name, values)
 		if err != nil {
 			return "", &nameRefusedError{reason: err.Error()}
 		}
@@ -141,7 +143,7 @@ func (l *launcher) name(ctx context.Context, prov, typ string) (string, error) {
 		}
 		tried = append(tried, name)
 		if err := e.opts.Jobs.CheckName(name); err != nil {
-			return "", &nameRefusedError{reason: fmt.Sprintf("machines.name %q gives %v", l.cfg.Machines.Name, err)}
+			return "", &nameRefusedError{reason: fmt.Sprintf("machines.name %q gives %v", cfg.Machines.Name, err)}
 		}
 		why, err := l.taken(ctx, p, name)
 		if err != nil {
@@ -187,13 +189,14 @@ func (l *launcher) taken(ctx context.Context, p provider.Provider, name string) 
 	return "", nil
 }
 
-func (l *launcher) start(ctx context.Context, ev state.Event) error {
+func (l *launcher) start(ctx context.Context, ev state.Event, machine config.Machine, source string) error {
 	e := l.engine
 	rec := state.Machine{
 		Name:         ev.Machine,
 		Provider:     ev.Provider,
 		Type:         ev.Type,
-		ConfigSource: e.opts.ConfigPath,
+		ConfigSource: source,
+		Config:       ev.Config,
 		State:        state.MachineLaunching,
 		CreatedAt:    l.now,
 		UpdatedAt:    l.now,
@@ -204,17 +207,18 @@ func (l *launcher) start(ctx context.Context, ev state.Event) error {
 	if err := e.opts.Store.Record(ctx, ev); err != nil {
 		return err
 	}
+	machine = machine.Render(config.MachineValues{Name: rec.Name, Provider: rec.Provider, Type: rec.Type})
 	e.inFlight.Add(1)
 	go func() {
 		defer e.inFlight.Done()
-		e.launch(rec)
+		e.launch(rec, machine)
 	}()
 	return nil
 }
 
-// launch takes a machine from launch to enlisted. On any failure it deletes
-// the machine at once.
-func (e *Engine) launch(rec state.Machine) {
+// launch takes a machine from launch through provisioning to enlisted. On
+// any failure it deletes the machine at once.
+func (e *Engine) launch(rec state.Machine, machine config.Machine) {
 	ctx := e.base
 	p, err := e.provider(rec.Provider)
 	if err != nil {
@@ -222,17 +226,25 @@ func (e *Engine) launch(rec state.Machine) {
 		return
 	}
 	started := e.opts.Now()
-	m, err := p.Launch(ctx, provider.Spec{Type: rec.Type, Name: rec.Name, Labels: e.labels()})
+	m, err := p.Launch(ctx, provider.Spec{Type: rec.Type, Name: rec.Name, Image: machine.Image, Labels: e.labels()})
 	if err != nil {
 		e.fail(rec, m, "launch", err)
 		return
 	}
-	if err := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineEnlisting, m.ID, e.opts.Now()); err != nil {
+	if err := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineProvisioning, m.ID, e.opts.Now()); err != nil {
 		e.fail(rec, m, "launch", err)
 		return
 	}
 	if err := p.Connect(ctx, m, e.opts.Jobs.CoordinatorPort()); err != nil {
 		e.fail(rec, m, "connect", err)
+		return
+	}
+	if err := e.provision(ctx, p, m, rec, machine.Provision); err != nil {
+		e.fail(rec, m, "provision", err)
+		return
+	}
+	if err := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineEnlisting, "", e.opts.Now()); err != nil {
+		e.fail(rec, m, "enlist", err)
 		return
 	}
 	shell := func(ctx context.Context, script string) ([]byte, error) { return p.Run(ctx, m, script) }
@@ -246,16 +258,41 @@ func (e *Engine) launch(rec state.Machine) {
 		return
 	}
 	e.report(ctx, state.Event{
-		At: now, Kind: KindEnlisted, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type,
+		At: now, Kind: KindEnlisted, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config,
 		Detail: fmt.Sprintf("%s (%s) joined the job system %s after its launch", rec.Name, m.ID, now.Sub(started).Round(time.Second)),
 	})
+}
+
+// provision runs the provisioning script on the machine and keeps what it
+// printed, so that a failed script can be read after its machine is gone.
+func (e *Engine) provision(ctx context.Context, p provider.Provider, m provider.Machine, rec state.Machine, script string) error {
+	if strings.TrimSpace(script) == "" {
+		return nil
+	}
+	started := e.opts.Now()
+	out, runErr := p.Run(ctx, m, script)
+	log := state.ProvisionLog{Machine: rec.Name, StartedAt: started, EndedAt: e.opts.Now(), Output: out}
+	if runErr != nil {
+		log.Error = runErr.Error()
+	}
+	if err := e.opts.Store.SaveProvisionLog(ctx, log); err != nil {
+		return errors.Join(runErr, err)
+	}
+	if runErr != nil {
+		return fmt.Errorf("%w; read its output with: trireme logs %s", runErr, rec.Name)
+	}
+	e.report(ctx, state.Event{
+		At: log.EndedAt, Kind: KindProvisioned, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config,
+		Detail: fmt.Sprintf("provisioned %s in %s; read its output with: trireme logs %s", rec.Name, log.EndedAt.Sub(started).Round(time.Second), rec.Name),
+	})
+	return nil
 }
 
 func (e *Engine) fail(rec state.Machine, m provider.Machine, stage string, cause error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.base), cleanupTimeout)
 	defer cancel()
 	e.report(ctx, state.Event{
-		At: e.opts.Now(), Kind: KindFailed, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type,
+		At: e.opts.Now(), Kind: KindFailed, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config,
 		Detail: fmt.Sprintf("%s of %s failed: %v", stage, rec.Name, cause),
 	})
 	e.discard(ctx, rec, m)
@@ -264,7 +301,7 @@ func (e *Engine) fail(rec state.Machine, m provider.Machine, stage string, cause
 // discard takes a machine out of the job system and deletes it. A machine
 // it cannot delete stays failed, and a later pass tries again.
 func (e *Engine) discard(ctx context.Context, rec state.Machine, m provider.Machine) {
-	ev := state.Event{Machine: rec.Name, Provider: rec.Provider, Type: rec.Type}
+	ev := state.Event{Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config}
 	p, err := e.provider(rec.Provider)
 	if err != nil {
 		e.deleteFailed(ctx, ev, rec, err)
@@ -371,8 +408,8 @@ func (e *Engine) resume(ctx context.Context) error {
 	for _, r := range records {
 		m := provider.Machine{ID: r.ProviderID, Name: r.Name, Type: r.Type, Labels: e.labels()}
 		switch r.State {
-		case state.MachineLaunching, state.MachineEnlisting:
-			e.report(ctx, state.Event{At: e.opts.Now(), Kind: KindDeleted, Machine: r.Name, Provider: r.Provider, Type: r.Type,
+		case state.MachineLaunching, state.MachineProvisioning, state.MachineEnlisting:
+			e.report(ctx, state.Event{At: e.opts.Now(), Kind: KindDeleted, Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config,
 				Detail: fmt.Sprintf("%s was %s when Trireme last stopped", r.Name, r.State)})
 			e.discard(ctx, r, m)
 		case state.MachineReady:

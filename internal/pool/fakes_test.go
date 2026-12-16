@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/zarpay/trireme/internal/jobsystem"
@@ -87,6 +88,10 @@ type fakeProvider struct {
 	// createThenFail makes a failed launch leave a machine behind, as a
 	// machine that never gets ready does.
 	createThenFail bool
+	// failScript makes a script that contains it fail, after it printed
+	// "provisioning failed".
+	failScript     string
+	ran            []string
 	launches       []provider.Spec
 	connected      []string
 	deleted        []string
@@ -174,8 +179,21 @@ func (f *fakeProvider) Delete(_ context.Context, m provider.Machine) error {
 	return nil
 }
 
-func (f *fakeProvider) Run(context.Context, provider.Machine, string) ([]byte, error) {
-	return nil, nil
+// Run notes each script as "machine: script".
+func (f *fakeProvider) Run(_ context.Context, m provider.Machine, script string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ran = append(f.ran, m.Name+": "+script)
+	if f.failScript != "" && strings.Contains(script, f.failScript) {
+		return []byte("provisioning failed\n"), errors.New("exit status 1")
+	}
+	return []byte("ran " + script + "\n"), nil
+}
+
+func (f *fakeProvider) scripts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.ran)
 }
 
 func (f *fakeProvider) Connect(_ context.Context, m provider.Machine, port int) error {

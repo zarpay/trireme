@@ -41,6 +41,16 @@ BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
 BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 
+CREATE TABLE IF NOT EXISTS provision_logs (
+	id         INTEGER PRIMARY KEY,
+	machine    TEXT NOT NULL,
+	started_at TEXT NOT NULL,
+	ended_at   TEXT NOT NULL,
+	error      TEXT NOT NULL DEFAULT '',
+	output     BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS provision_logs_by_machine ON provision_logs (machine, id);
+
 CREATE TABLE IF NOT EXISTS last_pass (
 	id      INTEGER PRIMARY KEY CHECK (id = 1),
 	at      TEXT NOT NULL,
@@ -53,16 +63,19 @@ CREATE TABLE IF NOT EXISTS last_pass (
 // position, so a database from an older Trireme gains what it lacks.
 var migrations = []string{
 	`ALTER TABLE machines ADD COLUMN provider_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE machines ADD COLUMN config TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE events ADD COLUMN config TEXT NOT NULL DEFAULT ''`,
 }
 
-// Machine states. Launching, enlisting and failed machines exist or may
-// exist at the provider; retired ones are gone.
+// Machine states. Launching, provisioning, enlisting and failed machines
+// exist or may exist at the provider; retired ones are gone.
 const (
-	MachineLaunching = "launching"
-	MachineEnlisting = "enlisting"
-	MachineReady     = "ready"
-	MachineFailed    = "failed"
-	MachineRetired   = "retired"
+	MachineLaunching    = "launching"
+	MachineProvisioning = "provisioning"
+	MachineEnlisting    = "enlisting"
+	MachineReady        = "ready"
+	MachineFailed       = "failed"
+	MachineRetired      = "retired"
 )
 
 type Store struct {
@@ -76,7 +89,9 @@ type Event struct {
 	Machine  string
 	Provider string
 	Type     string
-	Detail   string
+	// Config is the key of the machine config the event is about.
+	Config string
+	Detail string
 }
 
 type Pass struct {
@@ -140,8 +155,8 @@ func (s *Store) Close() error {
 
 func (s *Store) Record(ctx context.Context, e Event) error {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO events (at, kind, work, machine, provider, type, detail) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		formatTime(e.At), e.Kind, e.Work, e.Machine, e.Provider, e.Type, e.Detail)
+		`INSERT INTO events (at, kind, work, machine, provider, type, config, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		formatTime(e.At), e.Kind, e.Work, e.Machine, e.Provider, e.Type, e.Config, e.Detail)
 	if err != nil {
 		return fmt.Errorf("recording %s event: %w", e.Kind, err)
 	}
@@ -161,7 +176,7 @@ func (s *Store) RecentEvents(ctx context.Context, limit int) ([]Event, error) {
 }
 
 func (s *Store) query(ctx context.Context, where string, args ...any) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT at, kind, work, machine, provider, type, detail FROM events `+where, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT at, kind, work, machine, provider, type, config, detail FROM events `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading events: %w", err)
 	}
@@ -170,7 +185,7 @@ func (s *Store) query(ctx context.Context, where string, args ...any) ([]Event, 
 	for rows.Next() {
 		var e Event
 		var at string
-		if err := rows.Scan(&at, &e.Kind, &e.Work, &e.Machine, &e.Provider, &e.Type, &e.Detail); err != nil {
+		if err := rows.Scan(&at, &e.Kind, &e.Work, &e.Machine, &e.Provider, &e.Type, &e.Config, &e.Detail); err != nil {
 			return nil, fmt.Errorf("reading events: %w", err)
 		}
 		if e.At, err = parseTime(at); err != nil {
@@ -232,22 +247,25 @@ type Machine struct {
 	Type         string
 	ProviderID   string
 	ConfigSource string
-	State        string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	// Config is the key of the machine config the machine launched with.
+	// It serves only work with the same key.
+	Config    string
+	State     string
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // AddMachine records a machine about to launch. It takes the name of a
 // retired machine, whose launch and retirement stay in the event log.
 func (s *Store) AddMachine(ctx context.Context, m Machine) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO machines (name, provider, type, provider_id, config_source, state, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO machines (name, provider, type, provider_id, config_source, config, state, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT (name) DO UPDATE SET provider = excluded.provider, type = excluded.type,
-		   provider_id = excluded.provider_id, config_source = excluded.config_source, state = excluded.state,
+		   provider_id = excluded.provider_id, config_source = excluded.config_source, config = excluded.config, state = excluded.state,
 		   created_at = excluded.created_at, updated_at = excluded.updated_at
 		 WHERE machines.state = 'retired'`,
-		m.Name, m.Provider, m.Type, m.ProviderID, m.ConfigSource, m.State, formatTime(m.CreatedAt), formatTime(m.UpdatedAt))
+		m.Name, m.Provider, m.Type, m.ProviderID, m.ConfigSource, m.Config, m.State, formatTime(m.CreatedAt), formatTime(m.UpdatedAt))
 	if err != nil {
 		return fmt.Errorf("recording machine %s: %w", m.Name, err)
 	}
@@ -283,7 +301,7 @@ func (s *Store) MachineNamed(ctx context.Context, name string) (Machine, bool, e
 }
 
 func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Machine, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config_source, state, created_at, updated_at FROM machines `+where, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config_source, config, state, created_at, updated_at FROM machines `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading machines: %w", err)
 	}
@@ -292,7 +310,7 @@ func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Mach
 	for rows.Next() {
 		var m Machine
 		var created, updated string
-		if err := rows.Scan(&m.Name, &m.Provider, &m.Type, &m.ProviderID, &m.ConfigSource, &m.State, &created, &updated); err != nil {
+		if err := rows.Scan(&m.Name, &m.Provider, &m.Type, &m.ProviderID, &m.ConfigSource, &m.Config, &m.State, &created, &updated); err != nil {
 			return nil, fmt.Errorf("reading machines: %w", err)
 		}
 		if m.CreatedAt, err = parseTime(created); err != nil {
@@ -318,10 +336,11 @@ func (s *Store) CountEvents(ctx context.Context, kind string) (int, error) {
 	return n, nil
 }
 
-// Streak counts how many events of kind came last for a provider and type
-// since the last event of kind reset, and when the newest of them was.
-func (s *Store) Streak(ctx context.Context, provider, typ, kind, reset string) (int, time.Time, error) {
-	events, err := s.query(ctx, `WHERE provider = ? AND type = ? AND kind IN (?, ?) ORDER BY id DESC`, provider, typ, kind, reset)
+// Streak counts how many events of kind came last for a provider, type and
+// machine config since the last event of kind reset, and when the newest of
+// them was.
+func (s *Store) Streak(ctx context.Context, provider, typ, config, kind, reset string) (int, time.Time, error) {
+	events, err := s.query(ctx, `WHERE provider = ? AND type = ? AND config = ? AND kind IN (?, ?) ORDER BY id DESC`, provider, typ, config, kind, reset)
 	if err != nil {
 		return 0, time.Time{}, err
 	}
@@ -336,6 +355,58 @@ func (s *Store) Streak(ctx context.Context, provider, typ, kind, reset string) (
 		return 0, time.Time{}, nil
 	}
 	return n, events[0].At, nil
+}
+
+// maxLogBytes keeps a chatty provisioning script from filling the database.
+// The end of the output says most about a failure, so that is what stays.
+const maxLogBytes = 1 << 20
+
+type ProvisionLog struct {
+	Machine   string
+	StartedAt time.Time
+	EndedAt   time.Time
+	// Error is why provisioning failed. Empty means it succeeded.
+	Error  string
+	Output []byte
+}
+
+func (s *Store) SaveProvisionLog(ctx context.Context, l ProvisionLog) error {
+	out := l.Output
+	if len(out) > maxLogBytes {
+		out = append([]byte("[earlier output cut]\n"), out[len(out)-maxLogBytes:]...)
+	}
+	if out == nil {
+		out = []byte{}
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO provision_logs (machine, started_at, ended_at, error, output) VALUES (?, ?, ?, ?, ?)`,
+		l.Machine, formatTime(l.StartedAt), formatTime(l.EndedAt), l.Error, out)
+	if err != nil {
+		return fmt.Errorf("saving the provisioning log of %s: %w", l.Machine, err)
+	}
+	return nil
+}
+
+// LastProvisionLog gives the newest provisioning log of a machine name.
+func (s *Store) LastProvisionLog(ctx context.Context, machine string) (ProvisionLog, bool, error) {
+	l := ProvisionLog{Machine: machine}
+	var started, ended string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT started_at, ended_at, error, output FROM provision_logs WHERE machine = ? ORDER BY id DESC LIMIT 1`, machine).
+		Scan(&started, &ended, &l.Error, &l.Output)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ProvisionLog{}, false, nil
+	}
+	if err != nil {
+		return ProvisionLog{}, false, fmt.Errorf("reading the provisioning log of %s: %w", machine, err)
+	}
+	if l.StartedAt, err = parseTime(started); err != nil {
+		return ProvisionLog{}, false, fmt.Errorf("reading the provisioning log of %s: %w", machine, err)
+	}
+	if l.EndedAt, err = parseTime(ended); err != nil {
+		return ProvisionLog{}, false, fmt.Errorf("reading the provisioning log of %s: %w", machine, err)
+	}
+	return l, true, nil
 }
 
 func formatTime(t time.Time) string {
