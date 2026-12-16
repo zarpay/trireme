@@ -34,9 +34,11 @@ const (
 	catalogMaxAge     = 24 * time.Hour
 	catalogRetryAfter = time.Hour
 
-	// A machine's operating system and the job system's headroom take part
-	// of its memory, so work gets less than the type's nominal size.
-	usableMemoryShare = 0.9
+	// Measured on Boat's small, default and large types (2026-12-16): the
+	// kernel shows at most 95% of the nominal memory, and the system with a
+	// Takt worker holds up to 1.3 GB of that on a fresh machine.
+	visibleMemoryShare = 0.95
+	systemMemoryMB     = 1280
 
 	// The job system does not always say that only room holds work (Takt
 	// says so only when several machines could run it), so other waiting
@@ -385,8 +387,18 @@ func cheapest(cat catalog.Catalog, cfg config.Config, r jobsystem.Requirements) 
 func fits(t provider.MachineType, r jobsystem.Requirements) bool {
 	return t.Available &&
 		t.VCPU >= r.Cores &&
-		float64(t.MemoryGB)*1024*usableMemoryShare >= float64(r.MemoryMB) &&
+		usableMemoryMB(t) >= r.MemoryMB &&
 		hasTraits(t.Traits, r.Traits)
+}
+
+// usableMemoryMB is the most a job may ask for and still start on a fresh
+// machine of type t. Takt starts a job only when the free memory covers it
+// plus a headroom it keeps for the system: 5% of the machine's memory, at
+// least 512 MB and at most 2 GB.
+func usableMemoryMB(t provider.MachineType) int {
+	total := int(float64(t.MemoryGB*1024) * visibleMemoryShare)
+	headroom := min(max(total/20, 512), 2048)
+	return total - systemMemoryMB - headroom
 }
 
 func hasTraits(have, want []string) bool {

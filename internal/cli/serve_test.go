@@ -15,7 +15,7 @@ import (
 )
 
 const taktStatus = `{
-  "queued": [{"id": "job-1", "work_dir": "/src/core", "created_at": "2026-12-16T11:59:00Z", "needs": {"cores": 2, "mem_mb": 6144},
+  "queued": [{"id": "job-1", "work_dir": "/src/core", "created_at": "2026-12-16T11:59:00Z", "needs": {"cores": 2, "mem_mb": 5120},
               "wait_reason": "waits for rocinante: 0 of 12 cores free, needs 2"}]
 }`
 

@@ -187,8 +187,12 @@ func TestPass_PicksTheCheapestTypeThatFits(t *testing.T) {
 		want     string
 	}{
 		{"small work", 1, 2048, nil, "small"},
-		{"memory past small", 1, 6144, nil, "default"},
-		{"a 16 GB box gives work less than 16 GB", 1, 16384, nil, ""},
+		{"small fits what Takt leaves free on it", 1, 2048, nil, "small"},
+		{"memory past what Takt leaves free on small", 1, 2560, nil, "default"},
+		{"default fits what Takt leaves free on it", 1, 5888, nil, "default"},
+		{"a 6 GB job does not fit default", 1, 6144, nil, "large"},
+		{"large fits what Takt leaves free on it", 1, 13312, nil, "large"},
+		{"a 14 GB job does not fit large", 1, 14336, nil, ""},
 		{"cores past default", 6, 2048, []string{"linux", "amd64"}, "large"},
 		{"cores only the unavailable xlarge has", 12, 2048, nil, ""},
 		{"a trait no type has", 1, 2048, []string{"arm64"}, ""},
@@ -285,7 +289,7 @@ func TestPass_KeepsWithinMachinesMax(t *testing.T) {
 
 func TestPass_RecordsEachDecisionOnceAcrossRestarts(t *testing.T) {
 	w := newWorld(t, "")
-	w.wait("job", 1, 6144)
+	w.wait("job", 1, 5120)
 	w.pass()
 	w.now = w.now.Add(5 * time.Second)
 	w.restart()
@@ -307,7 +311,7 @@ func TestPass_RecordsEachDecisionOnceAcrossRestarts(t *testing.T) {
 
 func TestPass_RecordsAChangedDecision(t *testing.T) {
 	w := newWorld(t, "[machines]\nmax = 0\n")
-	w.wait("job", 1, 6144)
+	w.wait("job", 1, 5120)
 	w.pass()
 	if err := os.WriteFile(w.path("config.toml"), []byte("[providers.boat]\n[machines]\nmax = 2\n"), 0o644); err != nil {
 		t.Fatal(err)
