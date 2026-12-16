@@ -18,7 +18,16 @@ Trireme is at an early stage. It builds the catalogue: the machine types each pr
 
 ## Install
 
-There is no release yet. Build it from a checkout with `go install ./cmd/trireme`.
+Install Trireme with [mise](https://mise.jdx.dev). The repository is private, so mise needs a GitHub token that can read it. With the GitHub CLI signed in (`gh auth login`), give mise its token:
+
+```sh
+export GITHUB_TOKEN="$(gh auth token)"
+mise use -g github:zarpay/trireme
+```
+
+Without mise, download `trireme` for Linux or macOS from [Releases](https://github.com/zarpay/trireme/releases) and put it on your `PATH`, or build it from a checkout with `go install ./cmd/trireme`.
+
+Trireme needs [Takt](https://github.com/crmne/takt) and the `boat` CLI on the same machine.
 
 ## Configure
 
@@ -126,22 +135,9 @@ Trireme refuses a template it does not know, or a variable that is not set, and 
 
 Trireme signs in to Boat as you. It reads the sign-in of the `boat` CLI (run `boat login` once), or `BOAT_API_KEY` if it is set. It never writes Boat's own config. It also needs the `boat` CLI, on your `PATH` or in `~/.ascii/bin`, for SSH and for the forward that connects each machine to Takt, which Boat's API does not offer.
 
-## Usage
+## Start
 
-```sh
-trireme catalog refresh
-```
-
-This writes the catalogue to `~/.cache/trireme/catalog.json` and prints it:
-
-```
-boat  small    2 vCPU   4 GB   $0.018/h  available
-boat  default  4 vCPU   8 GB   $0.036/h  available
-boat  large    8 vCPU   16 GB  $0.072/h  available
-boat  xlarge   16 vCPU  32 GB  $0.200/h  not available: needs the $100/month plan or higher
-```
-
-If a refresh fails, Trireme keeps the last good catalogue and tells you what failed.
+Try Trireme first without launching anything:
 
 ```sh
 trireme serve --dry-run
@@ -167,6 +163,41 @@ On every pass, Trireme compares its records with Boat and with Takt:
 - A machine that is offline in Takt for 2 minutes gets its forward started again. If it is still offline 2 minutes later, Trireme retires it.
 
 Trireme acts only on machines with its own `trireme.user` and `trireme.host` labels. When it starts again, it connects its ready machines again and deletes those it left halfway through a launch or a retirement.
+
+Run it as a systemd user service, so it starts again after a crash or a reboot:
+
+```sh
+trireme service install
+```
+
+This writes `~/.config/systemd/user/trireme.service`, which runs `trireme serve`, enables it and starts it. Its log is in the journal:
+
+```sh
+journalctl --user -u trireme -f
+```
+
+The service gets the `PATH` of the shell you install it from, so it finds `takt` and `boat`. Flags after `--` go to `serve`, such as `trireme service install -- --dry-run`. Install again to change them, or after you upgrade Trireme: the unit runs the binary you installed it with. To set a variable such as `BOAT_API_KEY` or `TRIREME_MACHINES_MAX`, add a drop-in with `systemctl --user edit trireme`.
+
+systemd stops user services when you log out. To keep Trireme running, run `loginctl enable-linger` once.
+
+`trireme service uninstall` stops the service and removes it. `--name` gives the unit another name, and Trireme never replaces a unit it did not write.
+
+## Usage
+
+```sh
+trireme catalog refresh
+```
+
+This writes the catalogue to `~/.cache/trireme/catalog.json` and prints it:
+
+```
+boat  small    2 vCPU   4 GB   $0.018/h  available
+boat  default  4 vCPU   8 GB   $0.036/h  available
+boat  large    8 vCPU   16 GB  $0.072/h  available
+boat  xlarge   16 vCPU  32 GB  $0.200/h  not available: needs the $100/month plan or higher
+```
+
+If a refresh fails, Trireme keeps the last good catalogue and tells you what failed.
 
 ```sh
 trireme machines
@@ -204,10 +235,12 @@ Trireme keeps its records in `~/.local/state/trireme/trireme.db`, so decisions s
 ## Development
 
 ```sh
-mise install     # Go, hk and the pre-commit hook
+mise install     # Go, hk, GoReleaser and the pre-commit hook
 mise run check   # Format, vet and test
 mise run build   # Build ./trireme
 ```
+
+Push a `vX.Y.Z` tag to publish a release: GoReleaser builds `trireme` for Linux and macOS on amd64 and arm64, with checksums. `mise run release:check` builds the same release into `dist/` without publishing it.
 
 The tests run against fakes. One test launches a real `small` Boat machine, adds it to your local Takt coordinator and deletes it again. It costs a few cents and runs only when you ask for it:
 

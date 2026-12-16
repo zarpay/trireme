@@ -1,6 +1,7 @@
 [tools]
 go = "1.27.4"
 hk = "2.15.0"
+goreleaser = "2.20.6"
 
 [hooks]
 postinstall = "hk install --mise"
@@ -22,3 +23,6 @@ depends = ["fmt:check", "lint", "test"]
 
 [tasks.build]
 run = "go build -o trireme ./cmd/trireme"
+
+[tasks."release:check"]
+run = "goreleaser check && goreleaser release --snapshot --clean"
