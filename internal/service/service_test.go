@@ -202,3 +202,41 @@ func TestUninstall_SaysWhenNothingIsInstalled(t *testing.T) {
 		t.Errorf("systemctl calls = %q, want none", r.joined())
 	}
 }
+
+func TestDir_NeedsAnAbsoluteFolder(t *testing.T) {
+	noHome := func() (string, error) { return "", errors.New("$HOME is not defined") }
+	home := func() (string, error) { return "/home/you", nil }
+	tests := []struct {
+		name    string
+		xdg     string
+		home    func() (string, error)
+		want    string
+		wantErr bool
+	}{
+		{name: "XDG_CONFIG_HOME", xdg: "/cfg", home: noHome, want: "/cfg/systemd/user"},
+		{name: "the home folder", home: home, want: "/home/you/.config/systemd/user"},
+		{name: "a relative XDG_CONFIG_HOME", xdg: "cfg", home: home, want: "/home/you/.config/systemd/user"},
+		{name: "no home folder", home: noHome, wantErr: true},
+		{name: "a relative home folder", home: func() (string, error) { return "you", nil }, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getenv := func(k string) string {
+				if k == "XDG_CONFIG_HOME" {
+					return tt.xdg
+				}
+				return ""
+			}
+			got, err := service.Dir(getenv, tt.home)
+			if tt.wantErr {
+				if err == nil {
+					t.Errorf("Dir = %q, want an error", got)
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Errorf("Dir = %q, %v; want %q", got, err, tt.want)
+			}
+		})
+	}
+}

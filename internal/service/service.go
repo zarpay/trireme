@@ -12,8 +12,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-
-	"github.com/zarpay/trireme/internal/config"
 )
 
 // marker is how Trireme knows a unit file is its own, so that it never
@@ -80,9 +78,21 @@ WantedBy=default.target
 	return b.String()
 }
 
-// Dir is where systemd looks for the user's own units.
-func Dir() string {
-	return filepath.Join(config.Home(), "systemd", "user")
+// Dir is where systemd looks for the user's own units. Without a home
+// folder there is no such place, and a relative path would write the unit
+// wherever Trireme runs.
+func Dir(getenv func(string) string, home func() (string, error)) (string, error) {
+	if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
+		return filepath.Join(dir, "systemd", "user"), nil
+	}
+	h, err := home()
+	if err != nil {
+		return "", fmt.Errorf("finding the folder for systemd user units: %w", err)
+	}
+	if !filepath.IsAbs(h) {
+		return "", fmt.Errorf("finding the folder for systemd user units: the home folder %q is not an absolute path", h)
+	}
+	return filepath.Join(h, ".config", "systemd", "user"), nil
 }
 
 // Install writes u into dir, enables it and starts it, or restarts it if it
