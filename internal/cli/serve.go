@@ -51,7 +51,11 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 		return err
 	}
 	layers := config.Default(d.dirs.Config)
-	p, err := openBoat(d, layers, owner, errOut)
+	account, err := layers.Account()
+	if err != nil {
+		return err
+	}
+	p, err := openBoat(d, account, owner, errOut)
 	if err != nil {
 		return err
 	}

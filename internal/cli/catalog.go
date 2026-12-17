@@ -37,7 +37,11 @@ func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
 	failed := func(err error) error {
 		return fmt.Errorf("catalog refresh failed: %w (%s)", err, lastGood(path))
 	}
-	p, err := openBoat(d, config.Default(d.dirs.Config), provider.Owner{}, io.Discard)
+	cfg, err := config.Default(d.dirs.Config).Resolve("")
+	if err != nil {
+		return failed(err)
+	}
+	p, err := openBoat(d, cfg.Boat, provider.Owner{}, io.Discard)
 	if err != nil {
 		return failed(err)
 	}
@@ -54,12 +58,8 @@ func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
 	return w.Flush()
 }
 
-func openBoat(d deps, layers config.Layers, owner provider.Owner, log io.Writer) (*boat.Provider, error) {
-	cfg, err := layers.Resolve("")
-	if err != nil {
-		return nil, err
-	}
-	p, err := boat.Open(cfg.Boat, d.dirs.Config, d.client, owner, log)
+func openBoat(d deps, account config.Boat, owner provider.Owner, log io.Writer) (*boat.Provider, error) {
+	p, err := boat.Open(account, d.dirs.Config, d.client, owner, log)
 	if err != nil {
 		return nil, fmt.Errorf("boat: %w", err)
 	}

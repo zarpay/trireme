@@ -163,6 +163,8 @@ A machine that has run no job for `machines.retire_idle_after` is drained, remov
 
 Trireme acts only on machines with its own `trireme.user`, `trireme.host` and `trireme.instance` labels. The instance id is random and kept in `~/.local/state/trireme/instance-id`. Boat stops a machine at its TTL; Trireme keeps the TTL of its machines 2 hours ahead, so Boat stops them soon after Trireme dies. A machine Trireme cannot delete for 24 hours is given up and listed in `trireme status`.
 
+A mistake in the config does not stop `trireme serve`. As long as it can read Boat's `org` and `environment`, it keeps the TTL of its machines ahead, and each pass reports what is wrong until you fix it.
+
 Only one `trireme serve` runs at a time.
 
 Run it as a systemd user service, so it starts again after a crash or a reboot:

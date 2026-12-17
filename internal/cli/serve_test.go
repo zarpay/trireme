@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +74,32 @@ func TestServe(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("broken config", func(t *testing.T) {
+		e := setup(t, "[providers.boat]\norg = \"ZAR\"\n[machines]\nmax = -1\nmaxx = 2\n")
+		e.signIn(t)
+		m := state.Machine{Name: "trireme-you-x3k", Provider: "boat", Type: "small", ProviderID: "bx_x3k", State: state.MachineReady, CreatedAt: noon, UpdatedAt: noon}
+		if err := openStore(t, e).AddMachine(context.Background(), m); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		var out bytes.Buffer
+
+		err := e.exec(ctx, &out, fakeTakt, "serve", "--every", "10ms")
+
+		if err != nil || !strings.Contains(out.String(), "pass failed: reading ") || !strings.Contains(out.String(), "unknown settings machines.maxx") {
+			t.Errorf("serve = %v\n%s\nwant it to run and report the config", err, &out)
+		}
+		e.boat.mu.Lock()
+		defer e.boat.mu.Unlock()
+		kept := slices.ContainsFunc(e.boat.requests, func(r *http.Request) bool {
+			return r.Method == http.MethodPatch && r.URL.Path == "/api/v1/sandboxes/bx_x3k" && r.URL.Query().Get("org") == "ZAR"
+		})
+		if !kept {
+			t.Errorf("Boat got no TTL extension of bx_x3k in ZAR")
+		}
+	})
 }
 
 func TestStatus(t *testing.T) {
