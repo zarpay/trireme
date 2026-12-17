@@ -218,7 +218,7 @@ func (f *fakeProvider) Delete(_ context.Context, m provider.Machine) error {
 	if !ok {
 		return nil
 	}
-	if !provider.Owned(live, "Hans", "box.local") {
+	if !me.Owns(live) {
 		f.refusedDeletes = append(f.refusedDeletes, m.ID)
 		return provider.ErrNotOwned
 	}

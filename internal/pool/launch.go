@@ -131,8 +131,8 @@ func (l *launcher) name(ctx context.Context, cfg config.Config, prov, typ string
 		return "", err
 	}
 	values := nameValues{
-		user:     nameSafe(e.opts.User),
-		host:     nameSafe(e.opts.Host),
+		user:     nameSafe(e.opts.Owner.User),
+		host:     nameSafe(e.opts.Owner.Host),
 		provider: prov,
 		typ:      typ,
 		seq:      launches + len(l.reserved) + 1,
@@ -399,7 +399,7 @@ func (e *Engine) find(ctx context.Context, p provider.Provider, name string) (pr
 		return provider.Machine{}, false, fmt.Errorf("listing machines at %s: %w", p.Name(), err)
 	}
 	for _, m := range machines {
-		if m.Name == name && provider.Owned(m, e.opts.User, e.opts.Host) {
+		if m.Name == name && e.opts.Owner.Owns(m) {
 			return m, true, nil
 		}
 	}
@@ -460,7 +460,7 @@ func (e *Engine) provider(name string) (provider.Provider, error) {
 }
 
 func (e *Engine) labels() map[string]string {
-	return map[string]string{provider.LabelUser: e.opts.User, provider.LabelHost: e.opts.Host}
+	return e.opts.Owner.Labels()
 }
 
 // report records an event that no pass returns, and hands it to Notify.

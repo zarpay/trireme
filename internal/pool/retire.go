@@ -56,7 +56,7 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, cfg config.Config
 		}
 		byID := map[string]provider.Machine{}
 		for _, m := range listed {
-			if !provider.Owned(m, e.opts.User, e.opts.Host) {
+			if !e.opts.Owner.Owns(m) {
 				continue
 			}
 			byID[m.ID] = m

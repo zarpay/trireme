@@ -182,6 +182,9 @@ func TestReconcile_RetiresMachinesItHasNoRecordOf(t *testing.T) {
 		jobsystem.Worker{Name: "trireme-hans-lost", Online: true},
 		jobsystem.Worker{Name: "trireme-hans-busy", Online: true, RunningJobs: 1})
 	w.provider.add(provider.Machine{ID: "bx_other_host", Name: "trireme-hans-x", Labels: map[string]string{"trireme.user": "Hans", "trireme.host": "laptop"}})
+	twin := provider.Owner{User: me.User, Host: me.Host, Instance: "i2"}
+	w.provider.add(provider.Machine{ID: "bx_twin", Name: "trireme-hans-twin", Labels: twin.Labels()})
+	w.provider.add(provider.Machine{ID: "bx_no_instance", Name: "trireme-hans-old", Labels: map[string]string{"trireme.user": "Hans", "trireme.host": "box.local"}})
 	w.pass()
 
 	if !slices.Equal(w.provider.deleted, []string{"bx_lost"}) || !slices.Equal(w.jobs.retired, []string{"trireme-hans-lost"}) {

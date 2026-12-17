@@ -45,15 +45,15 @@ func TestLive_LaunchEnlistRetire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	owner := provider.Owner{User: "trireme-live-test", Host: host, Instance: strings.ToLower(rand.Text()[:12])}
 	p := boat.New(boat.Options{
 		Org:    os.Getenv("TRIREME_LIVE_BOAT_ORG"),
 		Token:  token,
 		Client: &http.Client{Timeout: 30 * time.Second},
-		User:   "trireme-live-test",
-		Host:   host,
+		Owner:  owner,
 		Log:    testLog{t},
 	})
-	labels := map[string]string{provider.LabelUser: "trireme-live-test", provider.LabelHost: host}
+	labels := owner.Labels()
 	name := "trireme-live-" + strings.ToLower(rand.Text()[:6])
 
 	var m provider.Machine

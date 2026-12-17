@@ -48,10 +48,9 @@ type Options struct {
 	Config      config.Layers
 	CatalogPath string
 	DryRun      bool
-	// User and Host name this Trireme. Its machines carry them as labels,
-	// and their names may use them.
-	User string
-	Host string
+	// Owner is this Trireme. Its machines carry its labels, and their
+	// names may use its user and host.
+	Owner provider.Owner
 	// Rand gives {{rand}} in machine names. Nil means a random suffix.
 	Rand func() string
 	// JoinTimeout bounds the join of a machine to the job system. Zero

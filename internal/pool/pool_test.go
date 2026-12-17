@@ -100,8 +100,7 @@ func (w *world) restart() {
 		CatalogPath: w.path("catalog.json"),
 		DryRun:      w.dryRun,
 		JoinTimeout: w.joinTimeout,
-		User:        "Hans",
-		Host:        "box.local",
+		Owner:       me,
 		Rand: func() string {
 			w.rands++
 			return fmt.Sprintf("r%d", w.rands)

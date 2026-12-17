@@ -69,8 +69,7 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 		Config:      config.Default(),
 		CatalogPath: config.CachePath("catalog.json"),
 		DryRun:      dryRun,
-		User:        o.user,
-		Host:        o.host,
+		Owner:       o,
 		Notify:      func(ev state.Event) { print(out, "%s\n", describeEvent(ev, dryRun)) },
 	})
 	defer engine.Wait()

@@ -19,6 +19,7 @@ import (
 	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/provider"
 	"github.com/zarpay/trireme/internal/provider/boat"
+	"github.com/zarpay/trireme/internal/state"
 )
 
 func catalogCmd(d deps) *cobra.Command {
@@ -42,7 +43,7 @@ func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
 	failed := func(err error) error {
 		return fmt.Errorf("catalog refresh failed: %w (%s)", err, lastGood(path))
 	}
-	providers, err := configuredProviders(d, owner{}, io.Discard)
+	providers, err := configuredProviders(d, provider.Owner{}, io.Discard)
 	if err != nil {
 		return failed(err)
 	}
@@ -60,22 +61,22 @@ func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
 	return w.Flush()
 }
 
-// owner is who this Trireme runs as. Its machines carry these labels.
-type owner struct {
-	user string
-	host string
-}
-
-func currentOwner() (owner, error) {
+// currentOwner is this Trireme: the user it runs as, its host, and the
+// instance id kept beside its records.
+func currentOwner() (provider.Owner, error) {
 	u, err := user.Current()
 	if err != nil {
-		return owner{}, fmt.Errorf("reading the current user: %w", err)
+		return provider.Owner{}, fmt.Errorf("reading the current user: %w", err)
 	}
 	host, err := os.Hostname()
 	if err != nil {
-		return owner{}, fmt.Errorf("reading the host name: %w", err)
+		return provider.Owner{}, fmt.Errorf("reading the host name: %w", err)
 	}
-	return owner{user: u.Username, host: host}, nil
+	id, err := state.InstanceID(config.StatePath("instance-id"))
+	if err != nil {
+		return provider.Owner{}, err
+	}
+	return provider.Owner{User: u.Username, Host: host, Instance: id}, nil
 }
 
 // providerKinds opens each provider Trireme knows, by its name in
@@ -84,12 +85,12 @@ var providerKinds = map[string]func(config.Account, provider.Setup) (provider.Pr
 	"boat": boat.Open,
 }
 
-func configuredProviders(d deps, o owner, log io.Writer) ([]provider.Provider, error) {
+func configuredProviders(d deps, o provider.Owner, log io.Writer) ([]provider.Provider, error) {
 	cfg, err := config.Default().Resolve("")
 	if err != nil {
 		return nil, err
 	}
-	setup := provider.Setup{Client: d.client, User: o.user, Host: o.host, Log: log}
+	setup := provider.Setup{Client: d.client, Owner: o, Log: log}
 	accounts := cfg.Accounts()
 	providers := make([]provider.Provider, 0, len(accounts))
 	for _, name := range slices.Sorted(maps.Keys(accounts)) {

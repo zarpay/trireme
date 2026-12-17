@@ -37,11 +37,10 @@ type Options struct {
 	// CLI is the boat binary, for what Boat's API does not offer: SSH and
 	// reverse forwards. Empty means FindCLI's answer.
 	CLI string
-	// User and Host are this Trireme's labels. Delete refuses machines
-	// without them.
-	User string
-	Host string
-	Log  io.Writer
+	// Owner gives this Trireme's labels. Delete refuses machines without
+	// them.
+	Owner provider.Owner
+	Log   io.Writer
 }
 
 type Provider struct {
@@ -72,8 +71,7 @@ func Open(account config.Account, s provider.Setup) (provider.Provider, error) {
 		Environment: a.Environment,
 		Token:       token,
 		Client:      s.Client,
-		User:        s.User,
-		Host:        s.Host,
+		Owner:       s.Owner,
 		Log:         s.Log,
 	}), nil
 }

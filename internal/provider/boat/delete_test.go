@@ -21,16 +21,18 @@ func (r redirect) RoundTrip(req *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(req)
 }
 
-func TestDelete_OnlyMachinesWithBothLabels(t *testing.T) {
+func TestDelete_OnlyMachinesWithAllThreeLabels(t *testing.T) {
 	tests := []struct {
 		name    string
 		labels  string
 		deletes bool
 	}{
-		{"both labels", `{"trireme.user": "hans", "trireme.host": "box"}`, true},
+		{"all three labels", `{"trireme.user": "hans", "trireme.host": "box", "trireme.instance": "i1"}`, true},
 		{"no labels", `{}`, false},
 		{"only the user", `{"trireme.user": "hans"}`, false},
-		{"another host", `{"trireme.user": "hans", "trireme.host": "laptop"}`, false},
+		{"another host", `{"trireme.user": "hans", "trireme.host": "laptop", "trireme.instance": "i1"}`, false},
+		{"no instance", `{"trireme.user": "hans", "trireme.host": "box"}`, false},
+		{"another instance on the same user and host", `{"trireme.user": "hans", "trireme.host": "box", "trireme.instance": "i2"}`, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -56,7 +58,7 @@ func TestDelete_OnlyMachinesWithBothLabels(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p := boat.New(boat.Options{Token: "boat_x", Client: &http.Client{Transport: redirect{target}}, User: "hans", Host: "box", CLI: "boat"})
+			p := boat.New(boat.Options{Token: "boat_x", Client: &http.Client{Transport: redirect{target}}, Owner: provider.Owner{User: "hans", Host: "box", Instance: "i1"}, CLI: "boat"})
 
 			err = p.Delete(context.Background(), provider.Machine{ID: "bx_1", Name: "trireme-hans-x"})
 

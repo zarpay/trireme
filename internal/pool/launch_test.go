@@ -15,7 +15,10 @@ import (
 	"github.com/zarpay/trireme/internal/state"
 )
 
-var owned = map[string]string{"trireme.user": "Hans", "trireme.host": "box.local"}
+var (
+	me    = provider.Owner{User: "Hans", Host: "box.local", Instance: "i1"}
+	owned = me.Labels()
+)
 
 // settle runs a pass and waits for the launches it started.
 func (w *world) settle() pool.Result {

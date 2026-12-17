@@ -8,11 +8,12 @@ import (
 )
 
 const (
-	LabelUser = "trireme.user"
-	LabelHost = "trireme.host"
+	LabelUser     = "trireme.user"
+	LabelHost     = "trireme.host"
+	LabelInstance = "trireme.instance"
 )
 
-var ErrNotOwned = errors.New("the machine lacks this Trireme's trireme.user and trireme.host labels")
+var ErrNotOwned = errors.New("the machine lacks this Trireme's trireme.user, trireme.host and trireme.instance labels")
 
 type MachineType struct {
 	Name string `json:"name"`
@@ -41,21 +42,38 @@ type Machine struct {
 	Labels map[string]string
 }
 
-// Owned says whether m carries both labels of the Trireme that runs as user
-// on host. Trireme acts only on machines it owns.
-func Owned(m Machine, user, host string) bool {
-	u, okUser := m.Labels[LabelUser]
-	h, okHost := m.Labels[LabelHost]
-	return okUser && okHost && u == user && h == host
+// Owner is one Trireme. Its machines carry its three labels. Two Triremes
+// can share a user and a host name, as containers or machines from one
+// snapshot do, so only Instance tells them apart.
+type Owner struct {
+	User     string
+	Host     string
+	Instance string
+}
+
+func (o Owner) Labels() map[string]string {
+	return map[string]string{LabelUser: o.User, LabelHost: o.Host, LabelInstance: o.Instance}
+}
+
+// Owns says whether m carries all of o's labels. Trireme acts only on
+// machines it owns.
+func (o Owner) Owns(m Machine) bool {
+	if o.Instance == "" {
+		return false
+	}
+	for k, v := range o.Labels() {
+		if got, ok := m.Labels[k]; !ok || got != v {
+			return false
+		}
+	}
+	return true
 }
 
 // Setup is what every provider gets from the Trireme that opens it.
 type Setup struct {
 	Client *http.Client
-	// User and Host are this Trireme's labels.
-	User string
-	Host string
-	Log  io.Writer
+	Owner  Owner
+	Log    io.Writer
 }
 
 type Provider interface {

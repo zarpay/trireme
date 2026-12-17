@@ -179,7 +179,7 @@ func (p *Provider) Delete(ctx context.Context, m provider.Machine) error {
 	if err != nil {
 		return fmt.Errorf("deleting %s: %w", m.Name, err)
 	}
-	if !provider.Owned(s.machine(), p.opts.User, p.opts.Host) {
+	if !p.opts.Owner.Owns(s.machine()) {
 		return fmt.Errorf("deleting %s (%s): %w", m.Name, m.ID, provider.ErrNotOwned)
 	}
 	header := http.Header{"X-Ascii-Confirm-Delete": {m.ID}}
