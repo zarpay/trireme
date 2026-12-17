@@ -1,0 +1,13 @@
+Run this on a Linux or macOS machine to join it (or: ssh <host> '<line>'); add --name <name> at its end to choose the machine's name. The token works once.
+
+sh -c "$(curl -fsSk --pinnedpubkey 'sha256//pin' https://127.0.0.1:7743/install || echo "echo takt: could not download the installer from https://127.0.0.1:7743, so nothing was installed. If this machine reaches the coordinator at another address, print the line again there with takt join-command --host ADDRESS >&2; exit 1")" takt-install --token tkj_secret
+
+Or on a Windows machine, in PowerShell (from cmd or over SSH: powershell -NoProfile -Command "<line>"), with the same token. Add -Name <name> at its end to choose the machine's name:
+
+[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor 3072;$k=[Convert]::FromBase64String('key');[Net.ServicePointManager]::ServerCertificateValidationCallback={param($s,$c)$x=New-Object Security.Cryptography.X509Certificates.X509Certificate2 $c;[Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]]($k+$x.PublicKey.EncodedKeyValue.RawData))) -eq 'ZDF0nRfOcHD/gjgQIhkrG/mkRIDm/KOK7wDB+amLLU0='};try{iex (New-Object Net.WebClient).DownloadString('https://127.0.0.1:7743/install.ps1')}catch{[Net.ServicePointManager]::ServerCertificateValidationCallback=$null;throw ('takt: could not load the installer from https://127.0.0.1:7743, so nothing was installed (' + $_.Exception.GetBaseException().Message + '). If this machine reaches the coordinator at another address, print the line again there with takt join-command --windows --host ADDRESS')};Join-Takt -Token tkj_secret
+
+Or install with the one-line installer there and paste this join code when it asks (it works once):
+
+takt-join-secret
+
+If 127.0.0.1 doesn't reach this machine from there, replace it with rocinante.local or 192.0.2.10 or 192.0.2.11 or 192.0.2.11, or print the line again with --host <address>. The worker tries every address.

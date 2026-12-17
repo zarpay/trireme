@@ -1,0 +1,589 @@
+{
+  "panel_actions": true,
+  "coordinator_version": "0.2.0",
+  "machines": [
+    {
+      "name": "rocinante",
+      "hostname": "rocinante",
+      "coordinator": true,
+      "version": "0.2.0",
+      "power": {
+        "wakeable": false,
+        "iface": "wlan0",
+        "mac": "2c:9c:58:eb:a3:25",
+        "broadcast": "192.0.2.255",
+        "reason": "wlan0 is Wi-Fi, and waking over Wi-Fi rarely works",
+        "can_suspend": true,
+        "unfixable": "no wired Ethernet"
+      },
+      "asleep_since": "0001-01-01T00:00:00Z",
+      "state": "ready",
+      "laptop": true,
+      "work_disk": {
+        "name": "disk",
+        "free_bytes": 151502729216,
+        "size_bytes": 981227360256,
+        "at": "2026-12-17T09:17:14.24010308+01:00"
+      },
+      "windows_vms": false,
+      "paused_since": "0001-01-01T00:00:00Z",
+      "shut_down_at": "0001-01-01T00:00:00Z",
+      "os": "linux",
+      "arch": "amd64",
+      "cores": 12,
+      "cpu_use_pct": 19.64586846543002,
+      "cpu_psi": 1.14,
+      "cpu_psi_measured": true,
+      "load_1": 2.15,
+      "mem_total_mb": 31393,
+      "mem_avail_mb": 12213,
+      "mem_psi": 0,
+      "mem_measured": true,
+      "jobs_use_mb": 2,
+      "jobs_budget_mb": 8128,
+      "gpus": [
+        {
+          "vendor": "amd",
+          "model": "AMD GPU 1002:15bf",
+          "driver": "amdgpu",
+          "target": "gfx1103",
+          "caps": [
+            "vulkan",
+            "opengl"
+          ],
+          "mem_mb": 512,
+          "mem_used_mb": 469,
+          "util_pct": 8,
+          "temp_c": 71,
+          "power_w": 26,
+          "util_known": true
+        }
+      ],
+      "free_disk_gb": 141,
+      "features": [
+        "linux",
+        "amd64",
+        "kvm",
+        "docker",
+        "ruby",
+        "go",
+        "node",
+        "postgres",
+        "chrome",
+        "browser",
+        "vulkan",
+        "opengl"
+      ],
+      "telemetry": {
+        "cpu_user_pct": 13.406408094435077,
+        "cpu_sys_pct": 6.239460370994941,
+        "per_core_pct": [
+          12.4,
+          9.3,
+          12.4,
+          11.2,
+          16.2,
+          10.1,
+          24.7,
+          16,
+          23,
+          17.2,
+          9.1,
+          74.3
+        ],
+        "load1": 2.15,
+        "load5": 2.68,
+        "load15": 1.9,
+        "uptime_sec": 772,
+        "mem_apps_mb": 18332,
+        "mem_cached_mb": 12611,
+        "mem_free_mb": 450,
+        "swap_total_mb": 15696,
+        "swap_used_mb": 745,
+        "mem_psi_full": 0,
+        "disk_total_gb": 913,
+        "disk_read_bps": 8233,
+        "disk_write_bps": 4116,
+        "net_rx_bps": 466751,
+        "net_tx_bps": 21693,
+        "sensors": [
+          {
+            "name": "Composite",
+            "kind": "temp",
+            "value": 46.9,
+            "unit": "°C"
+          },
+          {
+            "name": "Sensor 1",
+            "kind": "temp",
+            "value": 67.9,
+            "unit": "°C"
+          },
+          {
+            "name": "Sensor 2",
+            "kind": "temp",
+            "value": 46.9,
+            "unit": "°C"
+          },
+          {
+            "name": "acpitz",
+            "kind": "temp",
+            "value": 51.8,
+            "unit": "°C"
+          },
+          {
+            "name": "acpitz",
+            "kind": "temp",
+            "value": 50.8,
+            "unit": "°C"
+          },
+          {
+            "name": "acpitz",
+            "kind": "temp",
+            "value": 43.8,
+            "unit": "°C"
+          },
+          {
+            "name": "acpitz",
+            "kind": "temp",
+            "value": 93.8,
+            "unit": "°C"
+          },
+          {
+            "name": "mt7921_phy0",
+            "kind": "temp",
+            "value": 54,
+            "unit": "°C"
+          },
+          {
+            "name": "Fan",
+            "kind": "fan",
+            "value": 5067,
+            "unit": "rpm"
+          }
+        ],
+        "top_cpu": [
+          {
+            "name": "node",
+            "count": 3,
+            "cpu_pct": 9.4,
+            "mem_mb": 511
+          },
+          {
+            "name": "ruby",
+            "count": 1,
+            "cpu_pct": 1.8,
+            "mem_mb": 29
+          },
+          {
+            "name": "dockerd",
+            "count": 1,
+            "cpu_pct": 0.9,
+            "mem_mb": 121
+          },
+          {
+            "name": "herdr-app",
+            "count": 1,
+            "cpu_pct": 0.8,
+            "mem_mb": 186
+          },
+          {
+            "name": "takt",
+            "count": 2,
+            "cpu_pct": 0.7,
+            "mem_mb": 60
+          }
+        ],
+        "disk_io_known": true,
+        "net_known": true
+      },
+      "history": [
+        {
+          "ts": 1797495339273,
+          "cpu_user": 9.060402684563758,
+          "cpu_sys": 7.634228187919463,
+          "mem_pct": 60.15672283630109,
+          "mem_psi": 0,
+          "gpu_util": 10,
+          "gpu_vram": 91.6015625,
+          "disk_r": 4869370,
+          "disk_w": 3506765,
+          "net_rx": 70888,
+          "net_tx": 4233759
+        },
+        {
+          "ts": 1797495340275,
+          "cpu_user": 6.902356902356903,
+          "cpu_sys": 4.966329966329966,
+          "mem_pct": 60.22680215334629,
+          "mem_psi": 0,
+          "gpu_util": 13,
+          "gpu_vram": 91.6015625,
+          "disk_r": 3391488,
+          "net_rx": 307408,
+          "net_tx": 4187533
+        }
+      ],
+      "pub_key": "key",
+      "online": true,
+      "offline_since": "0001-01-01T00:00:00Z",
+      "last_probe_at": "2026-12-17T09:17:14.285673076+01:00",
+      "docker": {
+        "platform": "linux/amd64",
+        "cpus": 12,
+        "mem_mb": 31393,
+        "compose": true,
+        "cgroup_driver": "systemd"
+      },
+      "interactive_applied": true,
+      "vram": [
+        {
+          "name": "AMD GPU 1002:15bf",
+          "total_mb": 512,
+          "used_mb": 469,
+          "usage_only": true
+        }
+      ],
+      "reserved_cores": 0,
+      "reserved_mem_mb": 0,
+      "running_jobs": 0,
+      "interactive_on": true,
+      "interactive_cores": 2,
+      "interactive_mem_mb": 4096,
+      "keep_cores": 2,
+      "keep_mem_mb": 4096,
+      "sleep_after_sec": 600,
+      "capabilities": [
+        {
+          "key": "windows_vms",
+          "label": "Windows VMs",
+          "on": false
+        },
+        {
+          "key": "macos_vms",
+          "label": "macOS VMs",
+          "on": false,
+          "why_not": "only on a Mac"
+        },
+        {
+          "key": "linux_vm",
+          "label": "Linux VM for containers",
+          "on": false,
+          "why_not": "only on a Mac or a Windows machine (this machine runs containers itself)"
+        }
+      ]
+    },
+    {
+      "name": "trireme-user-mmdzec",
+      "hostname": "box-node-04a51c67ff41c220",
+      "version": "0.2.0",
+      "system_service": true,
+      "power": {
+        "wakeable": false,
+        "reason": "a cloud VM can't be woken by Wake-on-LAN",
+        "can_suspend": false,
+        "virtual": "kvm"
+      },
+      "asleep_since": "0001-01-01T00:00:00Z",
+      "state": "ready",
+      "headless": true,
+      "work_disk": {
+        "name": "disk",
+        "free_bytes": 122689871872,
+        "size_bytes": 157154062336,
+        "at": "2026-12-17T08:17:14.249665346Z"
+      },
+      "windows_vms": false,
+      "paused_since": "0001-01-01T00:00:00Z",
+      "shut_down_at": "0001-01-01T00:00:00Z",
+      "os": "linux",
+      "arch": "amd64",
+      "cores": 8,
+      "cpu_use_pct": 1.3924050632911393,
+      "cpu_psi": 0.21,
+      "cpu_psi_measured": true,
+      "load_1": 0.73,
+      "mem_total_mb": 15986,
+      "mem_avail_mb": 14509,
+      "mem_psi": 0,
+      "mem_measured": true,
+      "jobs_budget_mb": 13602,
+      "free_disk_gb": 114,
+      "features": [
+        "linux",
+        "amd64",
+        "kvm",
+        "mxc",
+        "linux-sandbox",
+        "docker",
+        "ruby",
+        "go",
+        "node",
+        "postgres",
+        "chrome",
+        "browser"
+      ],
+      "telemetry": {
+        "cpu_user_pct": 0.5063291139240507,
+        "cpu_sys_pct": 0.8860759493670887,
+        "per_core_pct": [
+          1,
+          2,
+          1,
+          0,
+          1,
+          0,
+          0,
+          6.9
+        ],
+        "load1": 0.73,
+        "load5": 0.39,
+        "load15": 0.18,
+        "uptime_sec": 547,
+        "mem_apps_mb": 1138,
+        "mem_cached_mb": 8437,
+        "mem_free_mb": 6411,
+        "swap_total_mb": 2047,
+        "swap_used_mb": 0,
+        "mem_psi_full": 0,
+        "disk_total_gb": 146,
+        "disk_read_bps": 0,
+        "disk_write_bps": 0,
+        "net_rx_bps": 391455,
+        "net_tx_bps": 59056110,
+        "top_cpu": [
+          {
+            "name": "ascii-capture",
+            "count": 1,
+            "cpu_pct": 4.6,
+            "mem_mb": 48
+          },
+          {
+            "name": "containerd",
+            "count": 1,
+            "cpu_pct": 0.5,
+            "mem_mb": 79
+          },
+          {
+            "name": "ariana-fswatch",
+            "count": 3,
+            "cpu_pct": 0.4,
+            "mem_mb": 4
+          },
+          {
+            "name": "dockerd",
+            "count": 1,
+            "cpu_pct": 0.3,
+            "mem_mb": 124
+          },
+          {
+            "name": "sshd",
+            "count": 3,
+            "cpu_pct": 0.2,
+            "mem_mb": 25
+          }
+        ],
+        "disk_io_known": true,
+        "net_known": true
+      },
+      "history": [
+        {
+          "ts": 1797495339633,
+          "cpu_user": 0.9768009768009768,
+          "cpu_sys": 0.8547008547008548,
+          "mem_pct": 7.175028149630927,
+          "mem_psi": 0,
+          "disk_w": 390095,
+          "net_rx": 4171111,
+          "net_tx": 63718
+        },
+        {
+          "ts": 1797495340605,
+          "cpu_user": 0.7874015748031495,
+          "cpu_sys": 0.6561679790026247,
+          "mem_pct": 7.15000625547354,
+          "mem_psi": 0,
+          "net_rx": 4150559,
+          "net_tx": 64906
+        }
+      ],
+      "pub_key": "key",
+      "online": true,
+      "offline_since": "0001-01-01T00:00:00Z",
+      "last_probe_at": "2026-12-17T09:17:14.293705089+01:00",
+      "docker": {
+        "platform": "linux/amd64",
+        "cpus": 8,
+        "mem_mb": 15986,
+        "compose": true,
+        "cgroup_driver": "systemd"
+      },
+      "interactive_applied": false,
+      "reserved_cores": 0,
+      "reserved_mem_mb": 0,
+      "running_jobs": 0,
+      "keep_cores": 2,
+      "keep_mem_mb": 4096,
+      "sleep_after_sec": 600,
+      "sleep_why_not": "a cloud VM can't be woken by Wake-on-LAN",
+      "capabilities": [
+        {
+          "key": "windows_vms",
+          "label": "Windows VMs",
+          "on": false
+        },
+        {
+          "key": "macos_vms",
+          "label": "macOS VMs",
+          "on": false,
+          "why_not": "only on a Mac"
+        },
+        {
+          "key": "linux_vm",
+          "label": "Linux VM for containers",
+          "on": false,
+          "why_not": "only on a Mac or a Windows machine (this machine runs containers itself)"
+        }
+      ]
+    }
+  ],
+  "running": null,
+  "queued": null,
+  "recent": [
+    {
+      "id": "20261217-090840-5a600d36",
+      "command": "echo trireme-takt020-live",
+      "work_dir": "/home/user/Source/zar/core",
+      "git_commit": "c611e42128ee93474ced521a87c0ccd683f0457b",
+      "repo_id": "core-dce3309b",
+      "snapshot_ref": "refs/takt/snap-1797494919141129482",
+      "base_ref": "refs/takt/snap-1797494919141129482-base",
+      "base_branch": "main",
+      "container": {
+        "source": ".devcontainer/core/devcontainer.json",
+        "project": "core-d6ca7a3c",
+        "compose": [
+          "backend/docker-compose.dev.yml",
+          ".devcontainer/core/compose.yml"
+        ],
+        "service": "web",
+        "run_services": [
+          "db",
+          "redis"
+        ],
+        "user": "rails",
+        "sidecar_mem_mb": 2048
+      },
+      "detached": true,
+      "submitter_pid": 89849,
+      "project": "core",
+      "requested_by": "Claude Code (t2cm)",
+      "kind": "trireme-020-live-1797494917",
+      "family": "echo trireme-takt020-live",
+      "needs": {
+        "cores": 0,
+        "mem_mb": 12288
+      },
+      "priority": 2,
+      "dedupe_key": "62d81328e16769b9",
+      "timeout_sec": 3600,
+      "state": "done",
+      "machine": "trireme-user-mmdzec",
+      "exit_code": 0,
+      "retries": 0,
+      "requeues": 1,
+      "tried_at": "0001-01-01T00:00:00Z",
+      "sidecar_peak_mb": 29,
+      "reserved_mem_mb": 14080,
+      "reserved_cores": 1,
+      "mem_clamp_mb": 14080,
+      "clamp_note": "14336MB asked is more than any eligible machine can give, so it runs with 14080MB, the most trireme-user-mmdzec can (memory cap too)",
+      "ship_sec": 147.808608737,
+      "prepare_sec": 146.511178362,
+      "log_path": "/home/user/.local/state/takt/logs/20261217-090840-5a600d36.log",
+      "created_at": "2026-12-17T09:08:40.212129554+01:00",
+      "started_at": "2026-12-17T09:11:07.173921024+01:00",
+      "ended_at": "2026-12-17T09:16:03.158350366+01:00",
+      "link_failed_since": "0001-01-01T00:00:00Z"
+    },
+    {
+      "id": "20261217-090755-08681eb4",
+      "command": "echo trireme-takt020-live-$(date +%s)",
+      "work_dir": "/home/user/Source/zar/core",
+      "git_commit": "c611e42128ee93474ced521a87c0ccd683f0457b",
+      "repo_id": "core-dce3309b",
+      "snapshot_ref": "refs/takt/snap-1797494873012621611",
+      "base_ref": "refs/takt/snap-1797494873012621611-base",
+      "base_branch": "main",
+      "container": {
+        "source": ".devcontainer/core/devcontainer.json",
+        "project": "core-d6ca7a3c",
+        "compose": [
+          "backend/docker-compose.dev.yml",
+          ".devcontainer/core/compose.yml"
+        ],
+        "service": "web",
+        "run_services": [
+          "db",
+          "redis"
+        ],
+        "user": "rails",
+        "sidecar_mem_mb": 2048
+      },
+      "detached": true,
+      "submitter_pid": 71792,
+      "project": "core",
+      "requested_by": "Claude Code (t2cm)",
+      "kind": "echo",
+      "family": "echo",
+      "needs": {
+        "cores": 0,
+        "mem_mb": 12288
+      },
+      "priority": 2,
+      "dedupe_key": "e5ad31385bab37bb",
+      "timeout_sec": 3600,
+      "state": "done",
+      "machine": "rocinante",
+      "exit_code": 0,
+      "retries": 0,
+      "tried_at": "0001-01-01T00:00:00Z",
+      "sidecar_peak_mb": 82,
+      "reserved_mem_mb": 2048,
+      "reserved_cores": 2,
+      "ship_sec": 2.960633658,
+      "prepare_sec": 6.894411739,
+      "sizing_hint": "this job peaked at 0.9G over the last 5 runs; ask --mem 2G (or omit --mem: Takt reserves 1.5 GB)",
+      "log_path": "/home/user/.local/state/takt/logs/20261217-090755-08681eb4.log",
+      "created_at": "2026-12-17T09:07:55.733862241+01:00",
+      "started_at": "2026-12-17T09:07:55.740233496+01:00",
+      "ended_at": "2026-12-17T09:08:07.717765989+01:00",
+      "link_failed_since": "0001-01-01T00:00:00Z"
+    }
+  ],
+  "median_submit_sec": 40.013368882500004,
+  "p90_submit_sec": 363.223196227,
+  "waste_hours": {
+    "cancelled": 1.1174809183230556,
+    "infra": 0.06155247503694444
+  },
+  "dedupe_hits": 1,
+  "events": [
+    {
+      "id": 12,
+      "machine": "rocinante",
+      "kind": "sleep",
+      "text": "rocinante went to sleep, so its 2 running jobs went back to the queue to run elsewhere",
+      "at": "2026-12-16T18:40:16.521970871+01:00"
+    },
+    {
+      "id": 11,
+      "machine": "rocinante",
+      "kind": "disk",
+      "text": "freed 20 GB on rocinante to make room: Docker's shared build cache; not Takt's, left alone in its cache dir: said",
+      "at": "2026-12-16T18:05:05.622249946+01:00"
+    }
+  ],
+  "order": [],
+  "agents_taught": true
+}

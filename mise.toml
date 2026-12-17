@@ -1,0 +1,28 @@
+[tools]
+go = "1.27.4"
+hk = "2.15.0"
+goreleaser = "2.20.6"
+
+[hooks]
+postinstall = "hk install --mise"
+
+[tasks.fmt]
+run = "gofmt -w cmd internal"
+
+[tasks."fmt:check"]
+run = 'test -z "$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }'
+
+[tasks.lint]
+run = "go vet ./..."
+
+[tasks.test]
+run = "go test -race ./..."
+
+[tasks.check]
+depends = ["fmt:check", "lint", "test"]
+
+[tasks.build]
+run = "go build -o trireme ./cmd/trireme"
+
+[tasks."release:check"]
+run = "goreleaser check && goreleaser release --snapshot --clean"

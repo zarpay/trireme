@@ -1,0 +1,1 @@
+takt: jobs off on trireme-live-glngef since 09:59: Takt runs nothing there and doesn't sleep or wake it; nothing was running there. takt machine set trireme-live-glngef --jobs on lets it run jobs again
