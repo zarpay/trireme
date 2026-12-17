@@ -75,6 +75,12 @@ type Engine struct {
 	reconnected map[string]time.Time
 	// keptAlive holds when each live machine's stop was last moved ahead.
 	keptAlive map[string]time.Time
+	// offlineKept holds when an offline machine was last kept, as for a job
+	// Takt reports there.
+	offlineKept map[string]time.Time
+	// deleteTried holds when the delete of each failed machine was last
+	// tried.
+	deleteTried map[string]time.Time
 	// lastGood is the last base config that resolved, which retires
 	// machines while the config is broken.
 	lastGood config.Config
@@ -96,7 +102,8 @@ func New(opts Options) *Engine {
 	if opts.LaunchTimeout == 0 {
 		opts.LaunchTimeout = defaultLaunchTimeout
 	}
-	return &Engine{opts: opts, base: context.Background(), reconnected: map[string]time.Time{}, keptAlive: map[string]time.Time{}}
+	return &Engine{opts: opts, base: context.Background(), reconnected: map[string]time.Time{}, keptAlive: map[string]time.Time{},
+		offlineKept: map[string]time.Time{}, deleteTried: map[string]time.Time{}}
 }
 
 // Start records the start and takes up the machines an earlier run left:

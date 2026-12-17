@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -456,10 +457,16 @@ func (e *Engine) retired(ctx context.Context, ev state.Event, name, detail strin
 	e.report(ctx, ev)
 }
 
+// deleteFailed records the machine failed. A machine failed already keeps
+// the time it first failed, which abandonAfter counts from.
 func (e *Engine) deleteFailed(ctx context.Context, ev state.Event, rec state.Machine, err error) {
 	ev.At, ev.Kind = e.opts.Now(), KindDeleteFailed
 	ev.Detail = fmt.Sprintf("could not delete %s: %v; trying again in %s", rec.Name, err, retryDeleteAfter)
-	if setErr := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineFailed, rec.ProviderID, ev.At); setErr != nil {
+	since := ev.At
+	if rec.State == state.MachineFailed {
+		since = rec.UpdatedAt
+	}
+	if setErr := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineFailed, rec.ProviderID, since); setErr != nil {
 		ev.Detail += fmt.Sprintf("; recording that failed too: %v", setErr)
 	}
 	e.report(ctx, ev)
@@ -481,29 +488,42 @@ func (e *Engine) worker(ctx context.Context, name string) (jobsystem.Worker, boo
 // find looks up a machine by name among those that carry this Trireme's
 // labels, for a launch that ended before the provider named its id.
 func (e *Engine) find(ctx context.Context, p provider.Provider, name string) (provider.Machine, bool, error) {
-	machines, err := p.List(ctx, e.opts.Owner.Labels())
+	owned, err := e.owned(ctx, p)
 	if err != nil {
-		return provider.Machine{}, false, fmt.Errorf("listing machines at %s: %w", p.Name(), err)
+		return provider.Machine{}, false, err
 	}
-	for _, m := range machines {
-		if m.Name == name && e.opts.Owner.Owns(m) {
+	for _, m := range owned {
+		if m.Name == name {
 			return m, true, nil
 		}
 	}
 	return provider.Machine{}, false, nil
 }
 
-// deleteFailedMachines tries again to delete machines whose deletion failed.
+// deleteFailedMachines tries again to delete machines whose deletion
+// failed, and gives up those that failed for abandonAfter.
 func (e *Engine) deleteFailedMachines(ctx context.Context, now time.Time) error {
 	records, err := e.opts.Store.Machines(ctx)
 	if err != nil {
 		return err
 	}
+	failed := map[string]bool{}
 	for _, r := range records {
-		if r.State == state.MachineFailed && now.Sub(r.UpdatedAt) >= retryDeleteAfter {
-			e.discard(ctx, r, provider.Machine{ID: r.ProviderID, Name: r.Name}, state.Event{})
+		if r.State != state.MachineFailed {
+			continue
 		}
+		failed[r.Name] = true
+		if now.Sub(r.UpdatedAt) >= abandonAfter {
+			e.abandon(ctx, now, r, fmt.Sprintf("%s could not be deleted for %s", r.Name, now.Sub(r.UpdatedAt).Round(time.Minute)))
+			continue
+		}
+		if now.Sub(r.UpdatedAt) < retryDeleteAfter || now.Sub(e.deleteTried[r.Name]) < retryDeleteAfter {
+			continue
+		}
+		e.deleteTried[r.Name] = now
+		e.discard(ctx, r, provider.Machine{ID: r.ProviderID, Name: r.Name}, state.Event{})
 	}
+	maps.DeleteFunc(e.deleteTried, func(name string, _ time.Time) bool { return !failed[name] })
 	return nil
 }
 

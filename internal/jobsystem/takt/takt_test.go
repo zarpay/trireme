@@ -317,8 +317,10 @@ func TestDrain_SaysHowManyJobsWentBackToTheQueue(t *testing.T) {
 	}{
 		{"0.1.6", "jobs-off-idle.txt", 0, false},
 		{"0.1.6", "jobs-off-busy.txt", 2, false},
+		{"0.1.6", "jobs-off-offline.txt", 0, false},
 		{"0.2.0", "jobs-off-idle.txt", 0, false},
 		{"0.2.0", "jobs-off-busy.txt", 1, false},
+		{"0.2.0", "jobs-off-offline.txt", 0, false},
 		{"0.2.0", "{ unexpected }", 0, true},
 	}
 	for _, tt := range tests {

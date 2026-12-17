@@ -22,6 +22,7 @@ const (
 	KindReconnect       = "reconnect"
 	KindOffline         = "offline"
 	KindKeepAliveFailed = "keep-alive-failed"
+	KindAbandoned       = "abandoned"
 
 	// The provider's forward restarts itself within about a minute of its
 	// tunnel dying, so a worker offline for longer needs more than that.
@@ -32,6 +33,14 @@ const (
 	// not stop a machine mid-job.
 	keepAliveFloor = 2 * time.Hour
 	keepAliveEvery = 5 * time.Minute
+
+	// A Takt worker exits 3 minutes after it loses the coordinator, so one
+	// offline this long runs nothing, whatever Takt last said of it; and a
+	// delete that failed this long will not succeed by retrying.
+	abandonAfter = 24 * time.Hour
+	// An offline machine whose drain did not settle is tried again this
+	// rarely, so that it does not log a kept machine every pass.
+	retryOfflineAfter = 15 * time.Minute
 )
 
 // reconcile compares the records with the provider and the job system,
@@ -48,29 +57,6 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, cfg config.Config
 		onRecord[r.Name] = true
 	}
 
-	type lostMachine struct {
-		p provider.Provider
-		m provider.Machine
-	}
-	lost := []lostMachine{}
-	atProvider := map[string]map[string]provider.Machine{}
-	for _, p := range e.opts.Providers {
-		listed, err := p.List(ctx, e.opts.Owner.Labels())
-		if err != nil {
-			return fmt.Errorf("listing machines at %s: %w", p.Name(), err)
-		}
-		byID := map[string]provider.Machine{}
-		for _, m := range listed {
-			if !e.opts.Owner.Owns(m) {
-				continue
-			}
-			byID[m.ID] = m
-			if !onRecord[m.Name] {
-				lost = append(lost, lostMachine{p, m})
-			}
-		}
-		atProvider[p.Name()] = byID
-	}
 	workers, err := e.opts.Jobs.Workers(ctx)
 	if err != nil {
 		return fmt.Errorf("reading workers: %w", err)
@@ -79,13 +65,28 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, cfg config.Config
 	for _, w := range workers {
 		inJobs[w.Name] = w
 	}
-	for _, l := range lost {
-		e.retireLost(ctx, l.p, l.m)
+	atProvider := map[string]map[string]provider.Machine{}
+	for _, p := range e.opts.Providers {
+		byID, err := e.owned(ctx, p)
+		if err != nil {
+			return err
+		}
+		for _, m := range byID {
+			if !onRecord[m.Name] {
+				e.retireLost(ctx, p, m)
+			}
+		}
+		atProvider[p.Name()] = byID
 	}
 
 	idle := []state.Machine{}
 	for _, r := range records {
 		live, known := atProvider[r.Provider]
+		if known && r.State == state.MachineAbandoned {
+			if _, listed := live[r.ProviderID]; !listed {
+				e.deletedByHand(ctx, r)
+			}
+		}
 		if !known || r.State != state.MachineReady {
 			continue
 		}
@@ -101,6 +102,7 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, cfg config.Config
 			e.offline(ctx, now, r, m, w)
 		default:
 			delete(e.reconnected, r.Name)
+			delete(e.offlineKept, r.Name)
 			busy := r.BusyAt
 			if w.RunningJobs > 0 {
 				busy = now
@@ -184,6 +186,7 @@ func (e *Engine) keepAlive(ctx context.Context, now time.Time) error {
 	ttl := max(2*e.lastGood.Machines.RetireIdleAfter, keepAliveFloor)
 	live := map[string]bool{}
 	due := map[string][]state.Machine{}
+	busy, readBusy := map[string]bool(nil), false
 	for _, r := range records {
 		if r.ProviderID == "" || !slices.Contains([]string{state.MachineReady, state.MachineDraining, state.MachineFailed}, r.State) {
 			continue
@@ -191,6 +194,19 @@ func (e *Engine) keepAlive(ctx context.Context, now time.Time) error {
 		live[r.Name] = true
 		if last, ok := e.keptAlive[r.Name]; ok && now.Sub(last) < keepAliveEvery {
 			continue
+		}
+		// A failed machine is kept alive only while it may run a job, so
+		// that one Trireme cannot delete still stops at its TTL.
+		if r.State == state.MachineFailed {
+			if now.Sub(r.UpdatedAt) >= abandonAfter {
+				continue
+			}
+			if !readBusy {
+				busy, readBusy = e.busyWorkers(ctx), true
+			}
+			if busy != nil && !busy[r.Name] {
+				continue
+			}
 		}
 		due[r.Provider] = append(due[r.Provider], r)
 	}
@@ -200,13 +216,7 @@ func (e *Engine) keepAlive(ctx context.Context, now time.Time) error {
 		if err != nil {
 			continue
 		}
-		listed, listErr := p.List(ctx, e.opts.Owner.Labels())
-		byID := map[string]provider.Machine{}
-		for _, m := range listed {
-			if e.opts.Owner.Owns(m) {
-				byID[m.ID] = m
-			}
-		}
+		byID, listErr := e.owned(ctx, p)
 		for _, r := range rs {
 			m, ok := byID[r.ProviderID]
 			if !ok && listErr == nil {
@@ -225,18 +235,46 @@ func (e *Engine) keepAlive(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+// busyWorkers names the workers that run a job. Nil means the job system
+// could not say.
+func (e *Engine) busyWorkers(ctx context.Context) map[string]bool {
+	workers, err := e.opts.Jobs.Workers(ctx)
+	if err != nil {
+		return nil
+	}
+	busy := map[string]bool{}
+	for _, w := range workers {
+		if w.RunningJobs > 0 {
+			busy[w.Name] = true
+		}
+	}
+	return busy
+}
+
 // offline restarts the forward of a worker the job system lost, and
-// retires the machine if that does not bring it back.
+// retires the machine if that does not bring it back. A machine it keeps,
+// as for a job Takt still reports there, it gives up after abandonAfter.
 func (e *Engine) offline(ctx context.Context, now time.Time, r state.Machine, m provider.Machine, w jobsystem.Worker) {
+	restarted, ok := e.reconnected[r.Name]
+	lost := w.OfflineSince
+	if lost.IsZero() {
+		lost = restarted
+	}
+	if !lost.IsZero() && now.Sub(lost) >= abandonAfter {
+		e.abandon(ctx, now, r, fmt.Sprintf("%s has been offline in the job system for %s", r.Name, now.Sub(lost).Round(time.Minute)))
+		return
+	}
 	since := w.OfflineSince
 	if since.IsZero() {
 		since = now
 	}
-	restarted, ok := e.reconnected[r.Name]
 	if ok && restarted.After(since) {
 		since = restarted
 	}
 	if now.Sub(since) < offlineAfter {
+		return
+	}
+	if kept, held := e.offlineKept[r.Name]; held && now.Sub(kept) < retryOfflineAfter {
 		return
 	}
 	ev := state.Event{At: now, Machine: r.Name, Provider: r.Provider, Type: r.Type}
@@ -259,7 +297,59 @@ func (e *Engine) offline(ctx context.Context, now time.Time, r state.Machine, m 
 	ev.Kind = KindOffline
 	if e.discard(ctx, r, m, ev) {
 		delete(e.reconnected, r.Name)
+		delete(e.offlineKept, r.Name)
+		return
 	}
+	e.offlineKept[r.Name] = now
+}
+
+// abandon stops acting on a machine that Trireme could not take out of
+// the pool within abandonAfter. Its stop is no longer moved ahead, so the
+// provider stops it at its TTL, and `trireme status` lists it until it is
+// deleted by hand.
+func (e *Engine) abandon(ctx context.Context, now time.Time, r state.Machine, why string) {
+	ev := state.Event{At: now, Kind: KindAbandoned, Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config,
+		Detail: fmt.Sprintf("%s, so Trireme gives it up: it no longer keeps %s (%s) alive, and %s stops it at its TTL. Check it, and delete it by hand", why, r.Name, r.ProviderID, r.Provider)}
+	if err := e.opts.Store.SetMachine(ctx, r.Name, state.MachineAbandoned, "", now); err != nil {
+		ev.Detail += fmt.Sprintf("; but recording that failed: %v", err)
+	}
+	if p, err := e.provider(r.Provider); err == nil {
+		p.Disconnect(provider.Machine{ID: r.ProviderID, Name: r.Name, Type: r.Type})
+	}
+	delete(e.reconnected, r.Name)
+	delete(e.offlineKept, r.Name)
+	delete(e.deleteTried, r.Name)
+	e.report(ctx, ev)
+}
+
+// deletedByHand retires the record of an abandoned machine once its
+// provider no longer has a machine of that name.
+func (e *Engine) deletedByHand(ctx context.Context, r state.Machine) {
+	p, err := e.provider(r.Provider)
+	if err != nil {
+		return
+	}
+	exists, err := p.HasName(ctx, r.Name)
+	if err != nil || exists {
+		return
+	}
+	e.retired(ctx, state.Event{Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config}, r.Name,
+		fmt.Sprintf("%s (%s), which Trireme gave up, is gone at %s", r.Name, r.ProviderID, p.Name()))
+}
+
+// owned lists by id the machines at p that carry this Trireme's labels.
+func (e *Engine) owned(ctx context.Context, p provider.Provider) (map[string]provider.Machine, error) {
+	listed, err := p.List(ctx, e.opts.Owner.Labels())
+	if err != nil {
+		return nil, fmt.Errorf("listing machines at %s: %w", p.Name(), err)
+	}
+	byID := map[string]provider.Machine{}
+	for _, m := range listed {
+		if e.opts.Owner.Owns(m) {
+			byID[m.ID] = m
+		}
+	}
+	return byID, nil
 }
 
 // retireLost retires a machine with this Trireme's labels that it has no

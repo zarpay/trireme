@@ -182,6 +182,29 @@ func TestStatus_ShowsWhatServeDecided(t *testing.T) {
 	}
 }
 
+func TestStatus_ListsTheMachinesTriremeGaveUp(t *testing.T) {
+	e := setupServe(t)
+	store, err := state.Open(config.StatePath("trireme.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.AddMachine(context.Background(), state.Machine{Name: "trireme-you-x3k", Provider: "boat", Type: "small", ProviderID: "bx_x3k", State: state.MachineAbandoned, CreatedAt: noon, UpdatedAt: noon})
+	store.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := e.runWith(t, context.Background(), "0.2.0", "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"delete it by hand", "trireme-you-x3k", "bx_x3k"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status lacks %q:\n%s", want, out)
+		}
+	}
+}
+
 func TestLogs_PrintsAMachinesProvisioningOutput(t *testing.T) {
 	e := setupServe(t)
 	if _, err := e.runWith(t, context.Background(), "0.2.0", "logs", "trireme-you-x3k"); err == nil || !strings.Contains(err.Error(), "has not run yet") {

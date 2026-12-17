@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"slices"
 	"text/tabwriter"
 	"time"
 
@@ -63,6 +64,10 @@ func status(ctx context.Context, out io.Writer) error {
 		}
 	}
 
+	if err := abandoned(ctx, store, out); err != nil {
+		return err
+	}
+
 	events, err := store.RecentEvents(ctx, recentDecisions)
 	if err != nil {
 		return err
@@ -77,6 +82,27 @@ func status(ctx context.Context, out io.Writer) error {
 		fmt.Fprintln(out, describeEvent(ev, pass.DryRun))
 	}
 	return nil
+}
+
+// abandoned lists the machines Trireme gave up, which stay until someone
+// deletes them by hand.
+func abandoned(ctx context.Context, store *state.Store, out io.Writer) error {
+	list, err := store.Machines(ctx)
+	if err != nil {
+		return err
+	}
+	list = slices.DeleteFunc(list, func(m state.Machine) bool { return m.State != state.MachineAbandoned })
+	if len(list) == 0 {
+		return nil
+	}
+	fmt.Fprintln(out, "\nTrireme gave these machines up and no longer keeps them alive. Check each, and delete it by hand:")
+	fmt.Fprintln(out)
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "WORKER\tPROVIDER\tID\tGIVEN UP")
+	for _, m := range list {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", m.Name, m.Provider, m.ProviderID, m.UpdatedAt.Local().Format("2006-01-02 15:04"))
+	}
+	return w.Flush()
 }
 
 func openState() (*state.Store, bool, error) {
@@ -117,7 +143,7 @@ func describeEvent(ev state.Event, dryRun bool) string {
 	case pool.KindNameRefused:
 		return fmt.Sprintf("%s  %s waits, no free machine name: %s", at, ev.Work, ev.Detail)
 	case pool.KindEnlisted, pool.KindProvisioned, pool.KindFailed, pool.KindDeleted, pool.KindDeleteFailed,
-		pool.KindRetire, pool.KindKept, pool.KindVanished, pool.KindRemoved, pool.KindLost, pool.KindReconnect, pool.KindOffline:
+		pool.KindRetire, pool.KindKept, pool.KindVanished, pool.KindRemoved, pool.KindLost, pool.KindReconnect, pool.KindOffline, pool.KindAbandoned:
 		return fmt.Sprintf("%s  %s %s: %s", at, ev.Machine, ev.Kind, ev.Detail)
 	case pool.KindPoolFull:
 		return fmt.Sprintf("%s  %s waits, the pool is full: %s", at, ev.Work, ev.Detail)

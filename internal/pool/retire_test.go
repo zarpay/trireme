@@ -615,3 +615,112 @@ func TestPass_KeepsMachinesAliveWhileItCannotAct(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteFailed_StopsKeepingAMachineAliveItCannotDelete(t *testing.T) {
+	tests := []struct {
+		name       string
+		workersErr error
+		keptFor    time.Duration
+	}{
+		{name: "its worker is gone from Takt"},
+		{name: "Takt cannot be read", workersErr: errors.New("takt reached no coordinator"), keptFor: 24 * time.Hour},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newLiveWorld(t, "[machines]\nretire_idle_after = \"30m\"\n")
+			name := w.ready()
+			w.provider.deleteErr = errors.New("the API key may not delete")
+			w.advance(time.Hour)
+			w.pass()
+			if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineFailed {
+				t.Fatalf("machines = %+v, want it failed", ms)
+			}
+
+			w.jobs.workersErr = tt.workersErr
+			failedAt := w.time()
+			lastKept := time.Time{}
+			for range 26 * 12 {
+				w.advance(5 * time.Minute)
+				before := len(w.provider.kept())
+				_, _ = w.engine.Pass(context.Background())
+				if len(w.provider.kept()) > before {
+					lastKept = w.time()
+				}
+			}
+			if got := lastKept.Sub(failedAt); got > tt.keptFor || (tt.keptFor > 0 && got < tt.keptFor-5*time.Minute) {
+				t.Errorf("kept alive for %s after it failed, want %s", got, tt.keptFor)
+			}
+			if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineAbandoned {
+				t.Fatalf("machines = %+v, want it abandoned", ms)
+			}
+			if !w.recorded(pool.KindAbandoned) {
+				t.Errorf("events = %v", w.kinds())
+			}
+			if n, err := w.store.PoolSize(context.Background()); err != nil || n != 0 {
+				t.Errorf("pool size = %d, %v; want the abandoned machine out of the pool", n, err)
+			}
+
+			w.provider.vanish("bx_1")
+			_, _ = w.engine.Pass(context.Background())
+			w.jobs.workersErr = nil
+			w.pass()
+			w.gone(name, "bx_1")
+		})
+	}
+}
+
+func TestReconcile_GivesUpAnOfflineMachineItKeeps(t *testing.T) {
+	tests := []struct {
+		name    string
+		running int
+		drain   error
+	}{
+		{name: "a stale job report", running: 1},
+		{name: "a drain that fails", drain: errors.New("takt said something new")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newLiveWorld(t, "")
+			name := w.ready()
+			w.jobs.drainErr = tt.drain
+			offline := w.time()
+			w.jobs.set(name, func(wk *jobsystem.Worker) { wk.Online, wk.OfflineSince, wk.RunningJobs = false, offline, tt.running })
+			for range 23 * 12 {
+				w.advance(5 * time.Minute)
+				w.pass()
+			}
+			if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
+				t.Fatalf("machines = %+v after 23 hours offline, want it kept", ms)
+			}
+			kept := 0
+			for _, k := range w.kinds() {
+				if k == pool.KindKept {
+					kept++
+				}
+			}
+			if kept > 23*4 || len(w.jobs.undrained) > 23*4 {
+				t.Errorf("logged %d kept and %d undrains in 23 hours, want at most one every 15 minutes", kept, len(w.jobs.undrained))
+			}
+
+			for range 2 * 12 {
+				w.advance(5 * time.Minute)
+				w.pass()
+			}
+			if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineAbandoned {
+				t.Fatalf("machines = %+v, want it abandoned", ms)
+			}
+			if !w.recorded(pool.KindAbandoned) {
+				t.Errorf("events = %v", w.kinds())
+			}
+			before := len(w.provider.kept())
+			w.advance(time.Hour)
+			w.pass()
+			if got := len(w.provider.kept()); got != before {
+				t.Errorf("kept alive %d more times after it was given up", got-before)
+			}
+			if len(w.provider.deleted) != 0 || len(w.jobs.retired) != 0 {
+				t.Errorf("deleted %v, retired %v; want it left for a person to check", w.provider.deleted, w.jobs.retired)
+			}
+		})
+	}
+}

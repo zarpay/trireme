@@ -68,6 +68,8 @@ var migrations = []string{}
 
 // Machine states. Launching, provisioning, enlisting, draining and failed
 // machines exist or may exist at the provider; retired ones are gone.
+// Abandoned ones may exist, but Trireme no longer acts on them and they
+// are not in the pool.
 const (
 	MachineLaunching    = "launching"
 	MachineProvisioning = "provisioning"
@@ -76,6 +78,7 @@ const (
 	MachineDraining     = "draining"
 	MachineFailed       = "failed"
 	MachineRetired      = "retired"
+	MachineAbandoned    = "abandoned"
 )
 
 type Store struct {
@@ -235,7 +238,7 @@ func (s *Store) LastPass(ctx context.Context) (Pass, bool, error) {
 
 func (s *Store) PoolSize(ctx context.Context) (int, error) {
 	var n int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM machines WHERE state != 'retired'`).Scan(&n); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM machines WHERE state NOT IN ('retired', 'abandoned')`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("counting machines: %w", err)
 	}
 	return n, nil

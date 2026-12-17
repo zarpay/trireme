@@ -41,6 +41,10 @@ type fakeJobs struct {
 	drained   []string
 	undrained []string
 	checkErr  error
+	// workersErr fails Workers, as a coordinator that does not answer does.
+	workersErr error
+	// drainErr fails Drain, as output Trireme does not know does.
+	drainErr error
 }
 
 func newFakeJobs() *fakeJobs {
@@ -60,6 +64,10 @@ func (f *fakeJobs) Workers(ctx context.Context) ([]jobsystem.Worker, error) {
 		return nil, err
 	}
 	f.mu.Lock()
+	if f.workersErr != nil {
+		defer f.mu.Unlock()
+		return nil, f.workersErr
+	}
 	workers := slices.Clone(f.workers)
 	after := f.afterWorkers
 	f.afterWorkers = nil
@@ -115,12 +123,12 @@ func (f *fakeJobs) Drain(ctx context.Context, name string) (int, error) {
 	}
 	f.mu.Lock()
 	f.drained = append(f.drained, name)
-	landing, onDrain := f.landing, f.onDrain
+	landing, onDrain, drainErr := f.landing, f.onDrain, f.drainErr
 	f.mu.Unlock()
 	if onDrain != nil {
 		onDrain()
 	}
-	return landing, nil
+	return landing, drainErr
 }
 
 func (f *fakeJobs) Undrain(ctx context.Context, name string) error {
@@ -197,6 +205,9 @@ type fakeProvider struct {
 	// keptAlive holds each KeepAlive as "id ttl".
 	keptAlive    []string
 	keepAliveErr error
+	// deleteErr fails every Delete, as an API key without the right to
+	// delete does.
+	deleteErr error
 }
 
 func newFakeProvider() *fakeProvider {
@@ -296,6 +307,9 @@ func (f *fakeProvider) Delete(_ context.Context, m provider.Machine) error {
 	live, ok := f.machines[m.ID]
 	if !ok {
 		return nil
+	}
+	if f.deleteErr != nil {
+		return f.deleteErr
 	}
 	if !me.Owns(live) {
 		f.refusedDeletes = append(f.refusedDeletes, m.ID)
