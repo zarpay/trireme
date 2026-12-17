@@ -72,6 +72,10 @@ type Engine struct {
 	reconnected map[string]time.Time
 	// keptAlive holds when each live machine's stop was last moved ahead.
 	keptAlive map[string]time.Time
+	// lastGood is the last base config that resolved, which retires
+	// machines while the config is broken.
+	lastGood config.Config
+	haveGood bool
 }
 
 type Result struct {
@@ -109,13 +113,31 @@ func (e *Engine) Wait() {
 
 func (e *Engine) Pass(ctx context.Context) (Result, error) {
 	now := e.opts.Now()
+	res := Result{Pass: state.Pass{At: now, DryRun: e.opts.DryRun, Waiting: []state.Waiting{}}}
+	if err := e.opts.Jobs.Check(ctx); err != nil {
+		return res, err
+	}
 	// base is the config of work from no project. It holds the settings
 	// of the whole pool, such as machines.min.
 	base, err := e.opts.Config.Resolve("")
-	if err != nil {
-		return Result{}, err
+	if err == nil {
+		e.lastGood, e.haveGood = base, true
 	}
-	res := Result{Pass: state.Pass{At: now, DryRun: e.opts.DryRun, Waiting: []state.Waiting{}}}
+	// Machines bill while they run, so retiring them does not wait for a
+	// config or a catalogue that planning needs.
+	if !e.opts.DryRun {
+		if err := e.deleteFailedMachines(ctx, now); err != nil {
+			return res, err
+		}
+		if e.haveGood {
+			if err := e.reconcile(ctx, now, e.lastGood); err != nil {
+				return res, err
+			}
+		}
+	}
+	if err != nil {
+		return res, err
+	}
 	cat, err := e.catalog(ctx, now, &res)
 	if err != nil {
 		return res, err
@@ -123,14 +145,6 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 	work, err := e.opts.Jobs.Work(ctx)
 	if err != nil {
 		return res, fmt.Errorf("reading waiting work: %w", err)
-	}
-	if !e.opts.DryRun {
-		if err := e.deleteFailedMachines(ctx, now); err != nil {
-			return res, err
-		}
-		if err := e.reconcile(ctx, now, base); err != nil {
-			return res, err
-		}
 	}
 	poolSize, err := e.opts.Store.PoolSize(ctx)
 	if err != nil {

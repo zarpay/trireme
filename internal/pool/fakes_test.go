@@ -40,10 +40,17 @@ type fakeJobs struct {
 	landing   int
 	drained   []string
 	undrained []string
+	checkErr  error
 }
 
 func newFakeJobs() *fakeJobs {
 	return &fakeJobs{work: []jobsystem.Work{}, workers: []jobsystem.Worker{}}
+}
+
+func (f *fakeJobs) Check(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.checkErr
 }
 
 func (f *fakeJobs) Work(context.Context) ([]jobsystem.Work, error) { return f.work, nil }

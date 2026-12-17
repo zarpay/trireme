@@ -3,7 +3,9 @@ package pool_test
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -476,5 +478,47 @@ func TestReconcile_ReportsAFailedKeepAlive(t *testing.T) {
 	w.pass()
 	if !w.recorded(pool.KindKeepAliveFailed) {
 		t.Errorf("events = %v", w.kinds())
+	}
+}
+
+func TestPass_CleansUpWhenPlanningCannot(t *testing.T) {
+	tests := []struct {
+		name   string
+		breaks func(*world)
+	}{
+		{"a broken user config", func(w *world) { w.write("config.toml", "[providers.boat]\nprovision = \"{{nope}}\"\n") }},
+		{"no catalogue", func(w *world) {
+			if err := os.Remove(w.path("catalog.json")); err != nil {
+				w.t.Fatal(err)
+			}
+			w.provider.err = errors.New("boat is down")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newLiveWorld(t, "[machines]\nretire_idle_after = \"30m\"\n")
+			name := w.ready()
+			w.pass()
+			tt.breaks(w)
+			w.advance(time.Hour)
+			if _, err := w.engine.Pass(context.Background()); err == nil {
+				t.Errorf("pass succeeded, want it to say what broke")
+			}
+			w.gone(name, "bx_1")
+		})
+	}
+}
+
+func TestPass_StopsActingOnAnUnsupportedJobSystem(t *testing.T) {
+	w := newLiveWorld(t, "")
+	w.ready()
+	w.advance(time.Hour)
+	w.jobs.checkErr = errors.New("takt 0.3.0 is not supported")
+	w.wait("more", 1, 2048)
+	if _, err := w.engine.Pass(context.Background()); err == nil || !strings.Contains(err.Error(), "0.3.0") {
+		t.Errorf("pass error = %v, want the version", err)
+	}
+	if len(w.jobs.drained) != 0 || len(w.provider.launched()) != 1 {
+		t.Errorf("drained %v, launched %v; want nothing done", w.jobs.drained, w.provider.launched())
 	}
 }

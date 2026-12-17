@@ -86,6 +86,21 @@ func TestNew_RefusesUntestedVersions(t *testing.T) {
 	}
 }
 
+func TestCheck_RefusesAVersionThatChangedAfterNew(t *testing.T) {
+	version := `{"version":"0.2.0","coordinator":{"version":"0.2.0"}}`
+	a, err := takt.New(context.Background(), func(context.Context, ...string) ([]byte, error) { return []byte(version), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Check(context.Background()); err != nil {
+		t.Fatalf("Check = %v on the same version", err)
+	}
+	version = `{"version":"0.3.0","coordinator":{"version":"0.2.0"}}`
+	if err := a.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "takt 0.3.0 is not supported") {
+		t.Errorf("Check = %v after an upgrade to 0.3.0", err)
+	}
+}
+
 func TestWork_LeavesOutHereJobs(t *testing.T) {
 	work, err := open(t, "0.1.6", "status.json").Work(context.Background())
 	if err != nil {
