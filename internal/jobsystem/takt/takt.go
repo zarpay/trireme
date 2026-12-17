@@ -8,11 +8,26 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/zarpay/trireme/internal/jobsystem"
+)
+
+const (
+	port          = 7743
+	enlistTimeout = 3 * time.Minute
+	enlistPoll    = 2 * time.Second
+	// Measured on Boat (2026-12-16): a fresh machine's system with a Takt worker holds up to 1.3 GB.
+	workerMemoryMB = 1280
+)
+
+var (
+	namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	joinToken   = regexp.MustCompile(`tkj_[A-Za-z0-9_-]+`)
+	requeued    = regexp.MustCompile(`the (\d+) jobs? running there went back to the queue`)
 )
 
 type Runner func(ctx context.Context, args ...string) ([]byte, error)
@@ -39,29 +54,33 @@ func New(run Runner) *Adapter {
 }
 
 type status struct {
-	Queued   []job     `json:"queued"`
+	Queued []struct {
+		ID         string    `json:"id"`
+		WorkDir    string    `json:"work_dir"`
+		Here       bool      `json:"here"`
+		Container  *struct{} `json:"container"`
+		CreatedAt  time.Time `json:"created_at"`
+		WaitReason string    `json:"wait_reason"`
+		WaitRoom   string    `json:"wait_room"`
+		Needs      struct {
+			Cores    int      `json:"cores"`
+			MemMB    int      `json:"mem_mb"`
+			Features []string `json:"features"`
+		} `json:"needs"`
+	} `json:"queued"`
 	Machines []machine `json:"machines"`
-	Recent   []ran     `json:"recent"`
+	Recent   []struct {
+		Machine string    `json:"machine"`
+		EndedAt time.Time `json:"ended_at"`
+	} `json:"recent"`
 }
 
-type ran struct {
-	Machine *string   `json:"machine"`
-	EndedAt time.Time `json:"ended_at"`
-}
-
-type job struct {
-	ID         string    `json:"id"`
-	WorkDir    string    `json:"work_dir"`
-	Here       bool      `json:"here"`
-	Container  *struct{} `json:"container"`
-	CreatedAt  time.Time `json:"created_at"`
-	WaitReason string    `json:"wait_reason"`
-	WaitRoom   string    `json:"wait_room"`
-	Needs      struct {
-		Cores    int      `json:"cores"`
-		MemMB    int      `json:"mem_mb"`
-		Features []string `json:"features"`
-	} `json:"needs"`
+type machine struct {
+	Name         string    `json:"name"`
+	State        string    `json:"state"`
+	Online       bool      `json:"online"`
+	RunningJobs  int       `json:"running_jobs"`
+	OfflineSince time.Time `json:"offline_since"`
 }
 
 func (a *Adapter) status(ctx context.Context) (status, error) {
@@ -76,10 +95,6 @@ func (a *Adapter) status(ctx context.Context) (status, error) {
 	return s, nil
 }
 
-// Work leaves out --here jobs: they run only on the machine that submitted
-// them, so no new machine can take them. Takt sets wait_room only when
-// several machines could run a job that asked for no features, and only room
-// holds it there.
 func (a *Adapter) Work(ctx context.Context) ([]jobsystem.Work, error) {
 	s, err := a.status(ctx)
 	if err != nil {
@@ -87,16 +102,18 @@ func (a *Adapter) Work(ctx context.Context) ([]jobsystem.Work, error) {
 	}
 	work := []jobsystem.Work{}
 	for _, j := range s.Queued {
+		// A --here job runs only on the machine that submitted it.
 		if j.Here {
 			continue
 		}
+		traits := append([]string{}, j.Needs.Features...)
+		// A container job brings its own browser.
+		if j.Container != nil {
+			traits = slices.DeleteFunc(traits, func(f string) bool { return f == "browser" || f == "chrome" })
+		}
 		work = append(work, jobsystem.Work{
-			ID: j.ID,
-			Requirements: jobsystem.Requirements{
-				Cores:    j.Needs.Cores,
-				MemoryMB: j.Needs.MemMB,
-				Traits:   hostTraits(j),
-			},
+			ID:           j.ID,
+			Requirements: jobsystem.Requirements{Cores: j.Needs.Cores, MemoryMB: j.Needs.MemMB, Traits: traits},
 			Source:       j.WorkDir,
 			WaitingSince: j.CreatedAt,
 			WaitsForRoom: j.WaitRoom != "",
@@ -106,64 +123,6 @@ func (a *Adapter) Work(ctx context.Context) ([]jobsystem.Work, error) {
 	return work, nil
 }
 
-// A container job brings its own browser in its image, so Takt does not ask
-// the host for one.
-func hostTraits(j job) []string {
-	traits := []string{}
-	for _, f := range j.Needs.Features {
-		if j.Container != nil && (f == "browser" || f == "chrome") {
-			continue
-		}
-		traits = append(traits, f)
-	}
-	return traits
-}
-
-// Port is where the coordinator listens for workers.
-const Port = 7743
-
-const (
-	enlistTimeout = 3 * time.Minute
-	enlistPoll    = 2 * time.Second
-)
-
-var (
-	namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	tokens      = regexp.MustCompile(`tkj_[A-Za-z0-9_-]+`)
-)
-
-// CheckName applies Takt's rule for machine names.
-func (a *Adapter) CheckName(name string) error {
-	if name == "local" || !namePattern.MatchString(name) {
-		return fmt.Errorf("%q is not a Takt machine name: use lowercase letters, digits and -, start with a letter or digit, at most 63 characters, and not local", name)
-	}
-	return nil
-}
-
-// Measured on Boat's small, default and large types (2026-12-16): the system
-// with a Takt worker holds up to 1.3 GB on a fresh machine.
-const workerMemoryMB = 1280
-
-// Admits applies Takt's rule for starting a job: the free memory must cover
-// the job plus a headroom Takt keeps for the system, 5% of the machine's
-// memory, at least 512 MB and at most 2 GB.
-func (a *Adapter) Admits(r jobsystem.Requirements, memoryMB, vcpu int) bool {
-	headroom := min(max(memoryMB/20, 512), 2048)
-	return r.Cores <= vcpu && r.MemoryMB <= memoryMB-workerMemoryMB-headroom
-}
-
-func (a *Adapter) CoordinatorPort() int {
-	return Port
-}
-
-type machine struct {
-	Name         string    `json:"name"`
-	State        string    `json:"state"`
-	Online       bool      `json:"online"`
-	RunningJobs  int       `json:"running_jobs"`
-	OfflineSince time.Time `json:"offline_since"`
-}
-
 func (a *Adapter) Workers(ctx context.Context) ([]jobsystem.Worker, error) {
 	s, err := a.status(ctx)
 	if err != nil {
@@ -171,23 +130,40 @@ func (a *Adapter) Workers(ctx context.Context) ([]jobsystem.Worker, error) {
 	}
 	ended := map[string]time.Time{}
 	for _, r := range s.Recent {
-		if r.Machine != nil && r.EndedAt.After(ended[*r.Machine]) {
-			ended[*r.Machine] = r.EndedAt
+		if r.EndedAt.After(ended[r.Machine]) {
+			ended[r.Machine] = r.EndedAt
 		}
 	}
 	workers := make([]jobsystem.Worker, 0, len(s.Machines))
 	for _, m := range s.Machines {
-		w := jobsystem.Worker{Name: m.Name, Online: m.Online, RunningJobs: m.RunningJobs, LastJobEnded: ended[m.Name]}
-		if !m.Online {
-			w.OfflineSince = m.OfflineSince
-		}
-		workers = append(workers, w)
+		workers = append(workers, jobsystem.Worker{
+			Name:         m.Name,
+			Online:       m.Online,
+			RunningJobs:  m.RunningJobs,
+			OfflineSince: m.OfflineSince,
+			LastJobEnded: ended[m.Name],
+		})
 	}
 	return workers, nil
 }
 
-// Enlist runs Takt's join line on the machine. The line dials the
-// coordinator at 127.0.0.1, which the provider's forward carries to this host.
+func (a *Adapter) CheckName(name string) error {
+	if name == "local" || !namePattern.MatchString(name) {
+		return fmt.Errorf("%q is not a Takt machine name: use lowercase letters, digits and -, start with a letter or digit, at most 63 characters, and not local", name)
+	}
+	return nil
+}
+
+func (a *Adapter) Admits(r jobsystem.Requirements, memoryMB, vcpu int) bool {
+	headroom := min(max(memoryMB/20, 512), 2048)
+	return r.Cores <= vcpu && r.MemoryMB <= memoryMB-workerMemoryMB-headroom
+}
+
+func (a *Adapter) CoordinatorPort() int {
+	return port
+}
+
+// Enlist dials the coordinator at 127.0.0.1, which the provider's forward carries to this host.
 func (a *Adapter) Enlist(ctx context.Context, name string, on jobsystem.Shell) error {
 	if err := a.CheckName(name); err != nil {
 		return err
@@ -196,36 +172,40 @@ func (a *Adapter) Enlist(ctx context.Context, name string, on jobsystem.Shell) e
 	if err != nil {
 		return err
 	}
-	line := ""
+	var join string
 	for l := range strings.Lines(string(out)) {
 		if strings.HasPrefix(l, "sh -c ") {
-			line = strings.TrimSpace(l)
+			join = strings.TrimSpace(l)
 			break
 		}
 	}
-	if line == "" {
+	if join == "" {
 		return errors.New("takt join-command printed no join line: is the coordinator running?")
 	}
-	if out, err := on(ctx, line+" --name "+name); err != nil {
-		return fmt.Errorf("the join line failed on %s: %w: %s", name, err, lastLines(out, 10))
+	if out, err := on(ctx, join+" --name "+name); err != nil {
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		tail := strings.Join(lines[max(0, len(lines)-10):], "\n")
+		return fmt.Errorf("the join line failed on %s: %w: %s", name, err, joinToken.ReplaceAllString(tail, "tkj_…"))
 	}
+	return a.waitReady(ctx, name)
+}
 
+func (a *Adapter) waitReady(ctx context.Context, name string) error {
 	deadline := time.Now().Add(enlistTimeout)
 	for {
 		s, err := a.status(ctx)
 		if err != nil {
 			return err
 		}
-		state := "not joined"
-		for _, m := range s.Machines {
-			if m.Name == name {
-				state = m.State
-				if m.Online && m.State == "ready" {
-					return nil
-				}
-			}
+		i := slices.IndexFunc(s.Machines, func(m machine) bool { return m.Name == name })
+		if i >= 0 && s.Machines[i].Online && s.Machines[i].State == "ready" {
+			return nil
 		}
 		if time.Now().After(deadline) {
+			state := "not joined"
+			if i >= 0 {
+				state = s.Machines[i].State
+			}
 			return fmt.Errorf("%s is %s in Takt %s after it joined", name, state, enlistTimeout)
 		}
 		select {
@@ -236,22 +216,18 @@ func (a *Adapter) Enlist(ctx context.Context, name string, on jobsystem.Shell) e
 	}
 }
 
-var requeued = regexp.MustCompile(`the (\d+) jobs? running there went back to the queue`)
-
-// Drain turns jobs off for the machine. Takt then sends the jobs running
-// there back to the queue, and says how many in words only.
 func (a *Adapter) Drain(ctx context.Context, name string) (int, error) {
 	out, err := a.run(ctx, "machine", "set", name, "--jobs", "off")
 	if err != nil {
 		return 0, err
 	}
-	if strings.Contains(string(out), "nothing was running there") {
-		return 0, nil
-	}
 	if m := requeued.FindSubmatch(out); m != nil {
 		return strconv.Atoi(string(m[1]))
 	}
-	return 0, fmt.Errorf("takt machine set %s --jobs off did not say what ran there: %s", name, strings.TrimSpace(string(out)))
+	if bytes.Contains(out, []byte("nothing was running there")) {
+		return 0, nil
+	}
+	return 0, fmt.Errorf("takt machine set %s --jobs off did not say what ran there: %s", name, bytes.TrimSpace(out))
 }
 
 func (a *Adapter) Undrain(ctx context.Context, name string) error {
@@ -262,10 +238,4 @@ func (a *Adapter) Undrain(ctx context.Context, name string) error {
 func (a *Adapter) Retire(ctx context.Context, name string) error {
 	_, err := a.run(ctx, "remove", name)
 	return err
-}
-
-// lastLines keeps the end of a command's output, without Takt's join tokens.
-func lastLines(out []byte, n int) string {
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	return tokens.ReplaceAllString(strings.Join(lines[max(0, len(lines)-n):], "\n"), "tkj_…")
 }

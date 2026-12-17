@@ -17,17 +17,7 @@ import (
 	"github.com/zarpay/trireme/internal/provider/boat"
 )
 
-type testLog struct{ t *testing.T }
-
-func (l testLog) Write(p []byte) (int, error) {
-	l.t.Log(strings.TrimSpace(string(p)))
-	return len(p), nil
-}
-
-// TestLive_LaunchEnlistRetire runs against real Boat and the local Takt
-// coordinator, and costs a few cents. Run it with TRIREME_LIVE=1, and
-// TRIREME_LIVE_BOAT_ORG to bill an organization.
-func TestLive_LaunchEnlistRetire(t *testing.T) {
+func TestLive(t *testing.T) {
 	if os.Getenv("TRIREME_LIVE") != "1" {
 		t.Skip("set TRIREME_LIVE=1 to launch a real Boat machine")
 	}
@@ -48,7 +38,7 @@ func TestLive_LaunchEnlistRetire(t *testing.T) {
 		Token:  token,
 		Client: &http.Client{Timeout: 30 * time.Second},
 		Owner:  owner,
-		Log:    testLog{t},
+		Log:    t.Output(),
 	})
 	labels := owner.Labels()
 	name := "trireme-live-" + strings.ToLower(rand.Text()[:6])

@@ -1,18 +1,22 @@
 package boat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/provider"
@@ -21,26 +25,23 @@ import (
 const (
 	apiURL   = "https://boat.dev/api/v1"
 	sizesURL = "https://docs.boat.dev/machines.md"
-
-	// Measured on Boat's small, default and large types (2026-12-16): the
-	// kernel shows at most 95% of the nominal memory.
+	// Measured on Boat (2026-12-16): the kernel sees at most 95% of the nominal memory.
 	visibleMemoryShare = 0.95
 )
 
-var ErrSignedOut = errors.New("not signed in to Boat: run `boat login` or set BOAT_API_KEY")
+var (
+	errSignedOut = errors.New("not signed in to Boat: run `boat login` or set BOAT_API_KEY")
+	errNoCLI     = errors.New("the boat CLI is not installed: install it from https://docs.boat.dev")
+)
 
 type Options struct {
 	Org         string
 	Environment string
 	Token       string
 	Client      *http.Client
-	// CLI is the boat binary, for what Boat's API does not offer: SSH and
-	// reverse forwards. Empty means FindCLI's answer.
-	CLI string
-	// Owner gives this Trireme's labels. Delete refuses machines without
-	// them.
-	Owner provider.Owner
-	Log   io.Writer
+	CLI         string
+	Owner       provider.Owner
+	Log         io.Writer
 }
 
 type Provider struct {
@@ -50,15 +51,11 @@ type Provider struct {
 	forwards map[string]*forward
 }
 
-// Account is Boat's part of [providers.boat].
-type Account struct {
-	Org         string `toml:"org"`
-	Environment string `toml:"environment"`
-}
-
-// Open makes the Boat provider from its config and the user's Boat sign-in.
 func Open(account config.Account, s provider.Setup) (provider.Provider, error) {
-	var a Account
+	var a struct {
+		Org         string `toml:"org"`
+		Environment string `toml:"environment"`
+	}
 	if err := account.Decode(&a); err != nil {
 		return nil, err
 	}
@@ -78,7 +75,7 @@ func Open(account config.Account, s provider.Setup) (provider.Provider, error) {
 
 func New(opts Options) *Provider {
 	if opts.CLI == "" {
-		opts.CLI = FindCLI()
+		opts.CLI = findCLI()
 	}
 	if opts.Log == nil {
 		opts.Log = io.Discard
@@ -86,8 +83,7 @@ func New(opts Options) *Provider {
 	return &Provider{opts: opts, forwards: map[string]*forward{}}
 }
 
-// FindCLI looks for boat on PATH, then where Boat's installer puts it.
-func FindCLI() string {
+func findCLI() string {
 	if path, err := exec.LookPath("boat"); err == nil {
 		return path
 	}
@@ -102,17 +98,13 @@ func FindCLI() string {
 	return ""
 }
 
-func (p *Provider) Name() string {
-	return "boat"
-}
-
 func Token(configHome string) (string, error) {
 	if key := os.Getenv("BOAT_API_KEY"); key != "" {
 		return key, nil
 	}
 	data, err := os.ReadFile(filepath.Join(configHome, "ascii", "boat", "config.json"))
 	if errors.Is(err, os.ErrNotExist) {
-		return "", ErrSignedOut
+		return "", errSignedOut
 	}
 	if err != nil {
 		return "", fmt.Errorf("reading Boat sign-in: %w", err)
@@ -124,76 +116,63 @@ func Token(configHome string) (string, error) {
 		return "", fmt.Errorf("reading Boat sign-in: %w", err)
 	}
 	if cfg.Token == "" {
-		return "", ErrSignedOut
+		return "", errSignedOut
 	}
 	return cfg.Token, nil
 }
 
-type limits struct {
-	OveragePrices struct {
-		VMHourDollars float64 `json:"vmHourDollars"`
-	} `json:"overagePrices"`
-	MachineTypes []struct {
-		Type      string  `json:"type"`
-		Available bool    `json:"available"`
-		Reason    *string `json:"reason"`
-	} `json:"machineTypes"`
-}
-
-type size struct {
-	vcpu      int
-	memoryGB  int
-	listPrice float64
+func (p *Provider) Name() string {
+	return "boat"
 }
 
 func (p *Provider) MachineTypes(ctx context.Context) ([]provider.MachineType, error) {
-	l, err := p.limits(ctx)
-	if err != nil {
-		return nil, err
+	var limits struct {
+		OveragePrices struct {
+			VMHourDollars float64 `json:"vmHourDollars"`
+		} `json:"overagePrices"`
+		MachineTypes []struct {
+			Type      string `json:"type"`
+			Available bool   `json:"available"`
+			Reason    string `json:"reason"`
+		} `json:"machineTypes"`
+	}
+	if err := p.call(ctx, http.MethodGet, "/limits", nil, nil, &limits); err != nil {
+		return nil, fmt.Errorf("limits: %w", err)
+	}
+	if limits.OveragePrices.VMHourDollars <= 0 {
+		return nil, errors.New("limits: no hourly price for a default machine")
 	}
 	sizes, err := p.sizes(ctx)
 	if err != nil {
-		return nil, err
-	}
-	if l.OveragePrices.VMHourDollars <= 0 {
-		return nil, errors.New("limits: no hourly price for a default machine")
+		return nil, fmt.Errorf("%s: %w", sizesURL, err)
 	}
 	base, ok := sizes["default"]
 	if !ok {
 		return nil, fmt.Errorf("%s: no size for default", sizesURL)
 	}
-
-	types := make([]provider.MachineType, 0, len(l.MachineTypes))
-	for _, mt := range l.MachineTypes {
+	types := make([]provider.MachineType, 0, len(limits.MachineTypes))
+	for _, mt := range limits.MachineTypes {
 		s, ok := sizes[mt.Type]
 		if !ok {
 			return nil, fmt.Errorf("%s: no size for %s", sizesURL, mt.Type)
 		}
-		t := provider.MachineType{
+		types = append(types, provider.MachineType{
 			Name:      mt.Type,
 			VCPU:      s.vcpu,
 			MemoryMB:  int(float64(s.memoryGB*1024) * visibleMemoryShare),
-			HourlyUSD: l.OveragePrices.VMHourDollars * s.listPrice / base.listPrice,
+			HourlyUSD: limits.OveragePrices.VMHourDollars * s.price / base.price,
 			Traits:    []string{"linux", "amd64"},
 			Available: mt.Available,
-		}
-		if mt.Reason != nil {
-			t.Reason = *mt.Reason
-		}
-		types = append(types, t)
-	}
-	if len(types) == 0 {
-		return nil, errors.New("limits: no machine types")
+			Reason:    mt.Reason,
+		})
 	}
 	return types, nil
 }
 
-func (p *Provider) limits(ctx context.Context) (limits, error) {
-	var l limits
-	if err := p.call(ctx, http.MethodGet, "/limits", nil, nil, nil, &l); err != nil {
-		return limits{}, fmt.Errorf("limits: %w", err)
-	}
-	return l, nil
+type size struct {
+	vcpu     int
+	memoryGB int
+	price    float64
 }
 
 func (p *Provider) sizes(ctx context.Context) (map[string]size, error) {
@@ -201,15 +180,70 @@ func (p *Provider) sizes(ctx context.Context) (map[string]size, error) {
 	if err != nil {
 		return nil, err
 	}
-	body, err := p.send(req)
+	page, err := p.send(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", sizesURL, err)
+		return nil, err
 	}
-	sizes, err := parseSizes(string(body))
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", sizesURL, err)
+	return parseSizes(string(page))
+}
+
+func parseSizes(page string) (map[string]size, error) {
+	sizes := map[string]size{}
+	var cols map[string]int
+	for line := range strings.Lines(page) {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "|") {
+			if cols != nil {
+				break
+			}
+			continue
+		}
+		cells := strings.Split(strings.Trim(line, "|"), "|")
+		for i := range cells {
+			cells[i] = strings.TrimSpace(cells[i])
+		}
+		if cols == nil {
+			cols = sizeColumns(cells)
+			continue
+		}
+		if len(cells) != len(cols) {
+			continue
+		}
+		quoted := strings.Split(cells[cols["size"]], "`")
+		if len(quoted) < 3 {
+			continue
+		}
+		name := quoted[1]
+		var s size
+		var err error
+		if s.price, err = strconv.ParseFloat(strings.Trim(cells[cols["per hour"]], `*\$ `), 64); err != nil {
+			return nil, fmt.Errorf("price of %s: %w", name, err)
+		}
+		if _, err := fmt.Sscan(cells[cols["cpu"]], &s.vcpu); err != nil {
+			return nil, fmt.Errorf("CPU of %s: %w", name, err)
+		}
+		if _, err := fmt.Sscan(cells[cols["ram"]], &s.memoryGB); err != nil {
+			return nil, fmt.Errorf("RAM of %s: %w", name, err)
+		}
+		sizes[name] = s
+	}
+	if len(sizes) == 0 {
+		return nil, errors.New("no table of sizes")
 	}
 	return sizes, nil
+}
+
+func sizeColumns(header []string) map[string]int {
+	cols := map[string]int{}
+	for i, c := range header {
+		cols[strings.ToLower(c)] = i
+	}
+	for _, want := range []string{"size", "per hour", "cpu", "ram"} {
+		if _, ok := cols[want]; !ok {
+			return nil
+		}
+	}
+	return cols
 }
 
 type statusError struct {
@@ -222,6 +256,51 @@ func (e *statusError) Error() string {
 	return e.status + ": " + e.msg
 }
 
+func isNotFound(err error) bool {
+	var se *statusError
+	return errors.As(err, &se) && se.code == http.StatusNotFound
+}
+
+func (p *Provider) call(ctx context.Context, method, path string, q url.Values, body, out any) error {
+	if q == nil {
+		q = url.Values{}
+	}
+	if p.opts.Org != "" && method != http.MethodPost {
+		q.Set("org", p.opts.Org)
+	}
+	u := apiURL + path
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	var reader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, reader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+p.opts.Token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if method == http.MethodDelete {
+		req.Header.Set("X-Ascii-Confirm-Delete", strings.TrimPrefix(path, "/sandboxes/"))
+	}
+	data, err := p.send(req)
+	if err != nil || out == nil {
+		return err
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("reading Boat's answer: %w", err)
+	}
+	return nil
+}
+
 func (p *Provider) send(req *http.Request) ([]byte, error) {
 	resp, err := p.opts.Client.Do(req)
 	if err != nil {
@@ -232,102 +311,48 @@ func (p *Provider) send(req *http.Request) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, &statusError{code: resp.StatusCode, status: resp.Status, msg: errorMessage(body)}
+	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+		return body, nil
 	}
-	return body, nil
-}
-
-func errorMessage(body []byte) string {
 	var e struct {
 		Message string `json:"message"`
 	}
+	msg := strings.TrimSpace(string(body[:min(len(body), 200)]))
 	if json.Unmarshal(body, &e) == nil && e.Message != "" {
-		return e.Message
+		msg = e.Message
 	}
-	return strings.TrimSpace(string(body[:min(len(body), 200)]))
+	return nil, &statusError{code: resp.StatusCode, status: resp.Status, msg: msg}
 }
 
-func parseSizes(page string) (map[string]size, error) {
-	var cols map[string]int
-	width := 0
-	sizes := map[string]size{}
-	for line := range strings.Lines(page) {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "|") {
-			if cols != nil {
-				break
-			}
-			continue
-		}
-		cells := splitRow(line)
-		if cols == nil {
-			cols = header(cells)
-			width = len(cells)
-			continue
-		}
-		if len(cells) != width {
-			continue
-		}
-		name := between(cells[cols["size"]], "`")
-		if name == "" {
-			continue
-		}
-		price, err := strconv.ParseFloat(strings.Trim(cells[cols["per hour"]], `*\$ `), 64)
-		if err != nil {
-			return nil, fmt.Errorf("price of %s: %w", name, err)
-		}
-		vcpu, err := leadingInt(cells[cols["cpu"]])
-		if err != nil {
-			return nil, fmt.Errorf("CPU of %s: %w", name, err)
-		}
-		mem, err := leadingInt(cells[cols["ram"]])
-		if err != nil {
-			return nil, fmt.Errorf("RAM of %s: %w", name, err)
-		}
-		sizes[name] = size{vcpu: vcpu, memoryGB: mem, listPrice: price}
+// command runs boat in its own process group, so that cancelling it also stops the ssh it starts.
+func (p *Provider) command(ctx context.Context, verb string, args ...string) *exec.Cmd {
+	full := []string{verb, "--no-update"}
+	if p.opts.Org != "" {
+		full = append(full, "--org", p.opts.Org)
 	}
-	if len(sizes) == 0 {
-		return nil, errors.New("no table of sizes")
+	cmd := exec.CommandContext(ctx, p.opts.CLI, append(full, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 	}
-	return sizes, nil
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
 }
 
-func header(cells []string) map[string]int {
-	want := []string{"size", "per hour", "cpu", "ram"}
-	cols := map[string]int{}
-	for i, c := range cells {
-		cols[strings.ToLower(c)] = i
-	}
-	for _, w := range want {
-		if _, ok := cols[w]; !ok {
-			return nil
-		}
-	}
-	return cols
+func (p *Provider) logf(format string, args ...any) {
+	fmt.Fprintf(p.opts.Log, "%s  "+format+"\n", append([]any{time.Now().Format(time.DateTime)}, args...)...)
 }
 
-func splitRow(line string) []string {
-	cells := strings.Split(strings.Trim(line, "|"), "|")
-	for i, c := range cells {
-		cells[i] = strings.TrimSpace(c)
+func sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
 	}
-	return cells
 }
 
-func between(s, quote string) string {
-	_, rest, ok := strings.Cut(s, quote)
-	if !ok {
-		return ""
-	}
-	inner, _, ok := strings.Cut(rest, quote)
-	if !ok {
-		return ""
-	}
-	return inner
-}
-
-func leadingInt(s string) (int, error) {
-	digits, _, _ := strings.Cut(s, " ")
-	return strconv.Atoi(digits)
+func tail(out []byte, n int) string {
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	return strings.Join(lines[max(0, len(lines)-n):], "\n")
 }

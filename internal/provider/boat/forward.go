@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"time"
 
@@ -11,12 +13,9 @@ import (
 )
 
 const (
-	forwardRetryMax = 30 * time.Second
-	// A forward that ran this long was healthy, so its next restart is quick.
-	forwardHealthy = time.Minute
-	reachTries     = 30
-	// The machine end of a forward can die while `boat forward` here keeps
-	// running, so the machine is checked, not only the process.
+	reachTries        = 30
+	forwardRetryMax   = 30 * time.Second
+	forwardHealthy    = time.Minute
 	forwardCheckEvery = 30 * time.Second
 	forwardMisses     = 2
 )
@@ -26,9 +25,6 @@ type forward struct {
 	done   chan struct{}
 }
 
-// Connect runs `boat forward --reverse`, which Boat's API does not offer, and
-// starts it again whenever it exits. It returns once the machine reaches the
-// port, or ctx ends.
 func (p *Provider) Connect(ctx context.Context, m provider.Machine, port int) error {
 	if p.opts.CLI == "" {
 		return errNoCLI
@@ -55,14 +51,7 @@ func (p *Provider) Connect(ctx context.Context, m provider.Machine, port int) er
 
 func (p *Provider) supervise(ctx context.Context, m provider.Machine, port int) {
 	delay := time.Second
-	for restart := false; ; restart = true {
-		if restart {
-			// The machine's sshd may still hold the port of the forward that
-			// died, and then the new one cannot bind it.
-			if _, err := p.Run(ctx, m, fmt.Sprintf("sudo fuser -k -n tcp %d >/dev/null 2>&1 || true", port)); err != nil {
-				fmt.Fprintf(p.opts.Log, "%s  could not free port %d on %s: %v\n", time.Now().Format("2006-01-02 15:04:05"), port, m.Name, err)
-			}
-		}
+	for {
 		var out bytes.Buffer
 		run, stop := context.WithCancel(ctx)
 		cmd := p.command(run, "forward", m.ID, "--reverse", "--local", strconv.Itoa(port))
@@ -78,25 +67,23 @@ func (p *Provider) supervise(ctx context.Context, m provider.Machine, port int) 
 		if time.Since(started) > forwardHealthy {
 			delay = time.Second
 		}
-		fmt.Fprintf(p.opts.Log, "%s  the forward for %s (%s) exited (%v: %s); starting it again in %s\n",
-			time.Now().Format("2006-01-02 15:04:05"), m.Name, m.ID, err, tail(out.Bytes(), 3), delay)
-		select {
-		case <-ctx.Done():
+		p.logf("the forward for %s (%s) exited (%v: %s); starting it again in %s", m.Name, m.ID, err, tail(out.Bytes(), 3), delay)
+		if sleep(ctx, delay) != nil {
 			return
-		case <-time.After(delay):
 		}
 		delay = min(delay*2, forwardRetryMax)
+		// The machine's sshd can still hold the port of the forward that died.
+		if _, err := p.Run(ctx, m, fmt.Sprintf("sudo fuser -k -n tcp %d >/dev/null 2>&1 || true", port)); err != nil {
+			p.logf("could not free port %d on %s: %v", port, m.Name, err)
+		}
 	}
 }
 
-// watch stops the forward when the machine no longer reaches the port
-// through it, so that supervise starts a new one.
 func (p *Provider) watch(ctx context.Context, stop context.CancelFunc, m provider.Machine, port int) {
 	probe := fmt.Sprintf("(exec 3<>/dev/tcp/127.0.0.1/%d) 2>/dev/null", port)
-	misses := 0
 	ticker := time.NewTicker(forwardCheckEvery)
 	defer ticker.Stop()
-	for {
+	for misses := 0; misses < forwardMisses; {
 		select {
 		case <-ctx.Done():
 			return
@@ -104,45 +91,31 @@ func (p *Provider) watch(ctx context.Context, stop context.CancelFunc, m provide
 		}
 		if _, err := p.Run(ctx, m, probe); err == nil {
 			misses = 0
-			continue
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		misses++
-		if misses >= forwardMisses {
-			fmt.Fprintf(p.opts.Log, "%s  %s no longer reaches port %d through its forward; stopping it\n", time.Now().Format("2006-01-02 15:04:05"), m.Name, port)
-			stop()
-			return
+		} else if ctx.Err() == nil {
+			misses++
 		}
 	}
+	p.logf("%s no longer reaches port %d through its forward; stopping it", m.Name, port)
+	stop()
 }
 
-// Disconnect stops the machine's forward and waits until it has exited.
 func (p *Provider) Disconnect(m provider.Machine) {
 	p.mu.Lock()
 	f, ok := p.forwards[m.ID]
 	delete(p.forwards, m.ID)
 	p.mu.Unlock()
-	if !ok {
-		return
-	}
-	f.cancel()
-	<-f.done
-}
-
-// Close stops every forward, so that none outlives Trireme.
-func (p *Provider) Close() error {
-	p.mu.Lock()
-	all := make([]*forward, 0, len(p.forwards))
-	for id, f := range p.forwards {
-		all = append(all, f)
-		delete(p.forwards, id)
-	}
-	p.mu.Unlock()
-	for _, f := range all {
+	if ok {
 		f.cancel()
 		<-f.done
+	}
+}
+
+func (p *Provider) Close() error {
+	p.mu.Lock()
+	ids := slices.Collect(maps.Keys(p.forwards))
+	p.mu.Unlock()
+	for _, id := range ids {
+		p.Disconnect(provider.Machine{ID: id})
 	}
 	return nil
 }
