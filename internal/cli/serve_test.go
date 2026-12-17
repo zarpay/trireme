@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -74,6 +76,38 @@ func TestServe(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unparsable config", func(t *testing.T) {
+		e := setup(t, "[providers.boat]\norg = \"ZAR\"\n")
+		e.signIn(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		if err := e.exec(ctx, io.Discard, fakeTakt, "serve", "--every", "10ms"); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(e.dirs.Config, "trireme", "config.toml"), "[providers.boat\norg = ZAR\n")
+		m := state.Machine{Name: "trireme-you-x3k", Provider: "boat", Type: "small", ProviderID: "bx_x3k", State: state.MachineReady, CreatedAt: noon, UpdatedAt: noon}
+		if err := openStore(t, e).AddMachine(context.Background(), m); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel = context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		var out bytes.Buffer
+
+		err := e.exec(ctx, &out, fakeTakt, "serve", "--every", "10ms")
+
+		if err != nil || !strings.Contains(out.String(), "using the Boat account from the last start") {
+			t.Errorf("serve = %v\n%s\nwant it to run on the saved account", err, &out)
+		}
+		e.boat.mu.Lock()
+		defer e.boat.mu.Unlock()
+		kept := slices.ContainsFunc(e.boat.requests, func(r *http.Request) bool {
+			return r.Method == http.MethodPatch && r.URL.Path == "/api/v1/sandboxes/bx_x3k" && r.URL.Query().Get("org") == "ZAR"
+		})
+		if !kept {
+			t.Errorf("Boat got no TTL extension of bx_x3k in ZAR")
+		}
+	})
 
 	t.Run("broken config", func(t *testing.T) {
 		e := setup(t, "[providers.boat]\norg = \"ZAR\"\n[machines]\nmax = -1\nmaxx = 2\n")
