@@ -39,10 +39,10 @@ type Boat struct {
 	Provision   string
 }
 
-type Machine struct {
-	Provider  string
-	Image     string
-	Provision string
+type Dirs struct {
+	Config string
+	Cache  string
+	State  string
 }
 
 type Layers struct {
@@ -79,16 +79,12 @@ var (
 	machineTemplates = []string{"machine.name", "machine.provider", "machine.type"}
 )
 
-func Default() (Layers, error) {
-	home, err := Home()
-	if err != nil {
-		return Layers{}, err
-	}
+func Default(configDir string) Layers {
 	return Layers{
 		System: "/etc/trireme/config.toml",
-		User:   filepath.Join(home, "trireme", "config.toml"),
+		User:   filepath.Join(configDir, "trireme", "config.toml"),
 		Env:    os.Environ,
-	}, nil
+	}
 }
 
 func (l Layers) Resolve(workDir string) (Config, error) {
@@ -139,17 +135,13 @@ func (l Layers) Resolve(workDir string) (Config, error) {
 	return c, nil
 }
 
-func (c Config) Machine() Machine {
-	return Machine{Provider: "boat", Image: c.Boat.Image, Provision: c.Boat.Provision}
-}
-
-func (m Machine) Key() string {
-	sum := sha256.Sum256([]byte(m.Provider + "\x00" + m.Image + "\x00" + m.Provision))
+func (b Boat) Key() string {
+	sum := sha256.Sum256([]byte(b.Image + "\x00" + b.Provision))
 	return hex.EncodeToString(sum[:6])
 }
 
-func (m Machine) Render(name, typ string) Machine {
-	values := map[string]string{"machine.name": name, "machine.provider": m.Provider, "machine.type": typ}
+func (b Boat) Render(name, typ string) Boat {
+	values := map[string]string{"machine.name": name, "machine.provider": "boat", "machine.type": typ}
 	fill := func(s string) string {
 		return placeholder.ReplaceAllStringFunc(s, func(match string) string {
 			if value, ok := values[placeholder.FindStringSubmatch(match)[1]]; ok {
@@ -158,9 +150,9 @@ func (m Machine) Render(name, typ string) Machine {
 			return match
 		})
 	}
-	m.Image = fill(m.Image)
-	m.Provision = fill(m.Provision)
-	return m
+	b.Image = fill(b.Image)
+	b.Provision = fill(b.Provision)
+	return b
 }
 
 func (c *Config) mergeFile(path string, project bool, env map[string]string) error {
@@ -365,33 +357,29 @@ func projectFiles(workDir string) []string {
 	return files
 }
 
-func Home() (string, error) {
-	return xdg("XDG_CONFIG_HOME", ".config")
-}
-
-func CachePath(name string) (string, error) {
-	dir, err := xdg("XDG_CACHE_HOME", ".cache")
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "trireme", name), nil
-}
-
-func StatePath(name string) (string, error) {
-	dir, err := xdg("XDG_STATE_HOME", filepath.Join(".local", "state"))
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "trireme", name), nil
-}
-
-func xdg(variable, fallback string) (string, error) {
-	if dir := os.Getenv(variable); filepath.IsAbs(dir) {
-		return dir, nil
-	}
+func XDG() (Dirs, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("finding the home folder: %w", err)
+		return Dirs{}, fmt.Errorf("finding the home folder: %w", err)
 	}
-	return filepath.Join(home, fallback), nil
+	return Dirs{
+		Config: xdg(home, "XDG_CONFIG_HOME", ".config"),
+		Cache:  xdg(home, "XDG_CACHE_HOME", ".cache"),
+		State:  xdg(home, "XDG_STATE_HOME", filepath.Join(".local", "state")),
+	}, nil
+}
+
+func (d Dirs) CachePath(name string) string {
+	return filepath.Join(d.Cache, "trireme", name)
+}
+
+func (d Dirs) StatePath(name string) string {
+	return filepath.Join(d.State, "trireme", name)
+}
+
+func xdg(home, variable, fallback string) string {
+	if dir := os.Getenv(variable); filepath.IsAbs(dir) {
+		return dir
+	}
+	return filepath.Join(home, fallback)
 }

@@ -21,19 +21,19 @@ import (
 
 const recentDecisions = 10
 
-func statusCmd() *cobra.Command {
+func statusCmd(d deps) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show the waiting work and the last decisions",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return status(cmd.Context(), cmd.OutOrStdout())
+			return status(cmd.Context(), d.dirs, cmd.OutOrStdout())
 		},
 	}
 }
 
-func status(ctx context.Context, out io.Writer) error {
-	store, ok, err := openState()
+func status(ctx context.Context, dirs config.Dirs, out io.Writer) error {
+	store, ok, err := openState(dirs)
 	if err != nil {
 		return err
 	}
@@ -103,11 +103,8 @@ func abandoned(ctx context.Context, store *state.Store, out io.Writer) error {
 	return w.Flush()
 }
 
-func openState() (*state.Store, bool, error) {
-	path, err := config.StatePath("trireme.db")
-	if err != nil {
-		return nil, false, err
-	}
+func openState(dirs config.Dirs) (*state.Store, bool, error) {
+	path := dirs.StatePath("trireme.db")
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}

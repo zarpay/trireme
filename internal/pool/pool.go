@@ -201,7 +201,7 @@ func (p *planner) place(ctx context.Context, w jobsystem.Work, maxUp int) (strin
 	}
 	t, fits := p.cheapest(w.Requirements)
 	if fits {
-		ev.Config = cfg.Machine().Key()
+		ev.Config = cfg.Boat.Key()
 	}
 	if m, ok := p.claim(w.Requirements, ev.Config); ok {
 		ev.Kind, ev.Provider, ev.Type, ev.Machine = KindCovered, m.Provider, m.Type, m.Name
@@ -254,7 +254,7 @@ func (p *planner) keepMin(ctx context.Context, cfg config.Config) error {
 			return nil
 		}
 		prov := p.opts.Provider.Name()
-		ev := state.Event{At: p.now, Kind: KindPlanLaunch, Provider: prov, Type: t.Name, Config: cfg.Machine().Key()}
+		ev := state.Event{At: p.now, Kind: KindPlanLaunch, Provider: prov, Type: t.Name, Config: cfg.Boat.Key()}
 		until, err := p.backoffUntil(ctx, ev)
 		if err != nil || p.now.Before(until) {
 			return err
@@ -302,7 +302,7 @@ func (p *planner) launch(ctx context.Context, ev state.Event, cfg config.Config,
 		return "", err
 	}
 	p.opts.Notify(ev)
-	machine := cfg.Machine().Render(name, ev.Type)
+	machine := cfg.Boat.Render(name, ev.Type)
 	p.inFlight.Add(1)
 	go func() {
 		defer p.inFlight.Done()

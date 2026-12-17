@@ -8,21 +8,23 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/zarpay/trireme/internal/config"
 )
 
-func logsCmd() *cobra.Command {
+func logsCmd(d deps) *cobra.Command {
 	return &cobra.Command{
 		Use:   "logs <machine>",
 		Short: "Print what a machine's provisioning script printed",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return logs(cmd.Context(), args[0], cmd.OutOrStdout(), cmd.ErrOrStderr())
+			return logs(cmd.Context(), d.dirs, args[0], cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 }
 
-func logs(ctx context.Context, machine string, out, errOut io.Writer) error {
-	store, ok, err := openState()
+func logs(ctx context.Context, dirs config.Dirs, machine string, out, errOut io.Writer) error {
+	store, ok, err := openState(dirs)
 	if err != nil {
 		return err
 	}

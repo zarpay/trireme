@@ -21,11 +21,11 @@ func TestLive(t *testing.T) {
 	if os.Getenv("TRIREME_LIVE") != "1" {
 		t.Skip("set TRIREME_LIVE=1 to launch a real Boat machine")
 	}
-	home, err := config.Home()
+	dirs, err := config.XDG()
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := boat.Token(home)
+	token, err := boat.Token(dirs.Config)
 	if err != nil {
 		t.Skipf("no Boat credentials: %v", err)
 	}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/zarpay/trireme/internal/catalog"
 	"github.com/zarpay/trireme/internal/cli"
+	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/provider"
 )
 
@@ -90,23 +91,23 @@ func (r redirect) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 type env struct {
-	config string
+	dirs   config.Dirs
 	boat   *fakeBoat
 	client *http.Client
 }
 
-func setup(t *testing.T, config string) *env {
+func setup(t *testing.T, toml string) *env {
 	t.Helper()
 	dir := t.TempDir()
-	e := &env{config: filepath.Join(dir, "config"), boat: &fakeBoat{page: machinesPage}}
+	e := &env{
+		dirs: config.Dirs{Config: filepath.Join(dir, "config"), Cache: filepath.Join(dir, "cache"), State: filepath.Join(dir, "state")},
+		boat: &fakeBoat{page: machinesPage},
+	}
 	t.Setenv("HOME", dir)
 	t.Setenv("PATH", "")
-	t.Setenv("XDG_CONFIG_HOME", e.config)
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
-	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("BOAT_API_KEY", "")
-	if config != "" {
-		writeFile(t, filepath.Join(e.config, "trireme", "config.toml"), config)
+	if toml != "" {
+		writeFile(t, filepath.Join(e.dirs.Config, "trireme", "config.toml"), toml)
 	}
 	server := httptest.NewServer(e.boat)
 	t.Cleanup(server.Close)
@@ -120,11 +121,11 @@ func setup(t *testing.T, config string) *env {
 
 func (e *env) signIn(t *testing.T) {
 	t.Helper()
-	writeFile(t, filepath.Join(e.config, "ascii", "boat", "config.json"), boatSignIn)
+	writeFile(t, filepath.Join(e.dirs.Config, "ascii", "boat", "config.json"), boatSignIn)
 }
 
 func (e *env) exec(ctx context.Context, out io.Writer, runTakt func(context.Context, ...string) ([]byte, error), args ...string) error {
-	cmd := cli.New(e.client, func() time.Time { return noon }, runTakt)
+	cmd := cli.New(e.client, func() time.Time { return noon }, runTakt, e.dirs)
 	cmd.SetOut(out)
 	cmd.SetErr(out)
 	cmd.SetArgs(args)
@@ -198,7 +199,7 @@ func TestCatalogRefresh(t *testing.T) {
 			if !tt.signedOut {
 				e.signIn(t)
 			}
-			catalogPath := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "trireme", "catalog.json")
+			catalogPath := e.dirs.CachePath("catalog.json")
 			if tt.cached {
 				writeFile(t, catalogPath, staleCatalog)
 			}
@@ -244,7 +245,7 @@ func TestCatalogRefresh(t *testing.T) {
 			if got := limits.Header.Get("Authorization"); got != tt.wantAuth {
 				t.Errorf("Authorization = %q, want %q", got, tt.wantAuth)
 			}
-			boatConfig, err := os.ReadFile(filepath.Join(e.config, "ascii", "boat", "config.json"))
+			boatConfig, err := os.ReadFile(filepath.Join(e.dirs.Config, "ascii", "boat", "config.json"))
 			if tt.signedOut != os.IsNotExist(err) || !tt.signedOut && string(boatConfig) != boatSignIn {
 				t.Errorf("Boat config = %q, %v; want it untouched", boatConfig, err)
 			}

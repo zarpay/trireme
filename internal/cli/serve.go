@@ -41,41 +41,26 @@ func serveCmd(d deps) *cobra.Command {
 }
 
 func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, errOut io.Writer) error {
-	lockPath, err := config.StatePath("trireme.lock")
-	if err != nil {
-		return err
-	}
-	unlock, err := state.Lock(lockPath)
+	unlock, err := state.Lock(d.dirs.StatePath("trireme.lock"))
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	owner, err := currentOwner()
+	owner, err := currentOwner(d.dirs)
 	if err != nil {
 		return err
 	}
-	layers, err := config.Default()
-	if err != nil {
-		return err
-	}
+	layers := config.Default(d.dirs.Config)
 	p, err := openBoat(d, layers, owner, errOut)
 	if err != nil {
 		return err
 	}
 	defer p.Close()
-	dbPath, err := config.StatePath("trireme.db")
-	if err != nil {
-		return err
-	}
-	store, err := state.Open(dbPath)
+	store, err := state.Open(d.dirs.StatePath("trireme.db"))
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	catalogPath, err := config.CachePath("catalog.json")
-	if err != nil {
-		return err
-	}
 
 	engine := pool.New(pool.Options{
 		Jobs:        takt.New(d.takt),
@@ -83,7 +68,7 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 		Store:       store,
 		Now:         d.now,
 		Config:      layers,
-		CatalogPath: catalogPath,
+		CatalogPath: d.dirs.CachePath("catalog.json"),
 		DryRun:      dryRun,
 		Owner:       owner,
 		Notify:      func(ev state.Event) { fmt.Fprintln(out, describeEvent(ev, dryRun)) },
@@ -112,7 +97,7 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 	}
 }
 
-func currentOwner() (provider.Owner, error) {
+func currentOwner(dirs config.Dirs) (provider.Owner, error) {
 	u, err := user.Current()
 	if err != nil {
 		return provider.Owner{}, fmt.Errorf("reading the current user: %w", err)
@@ -121,11 +106,7 @@ func currentOwner() (provider.Owner, error) {
 	if err != nil {
 		return provider.Owner{}, fmt.Errorf("reading the host name: %w", err)
 	}
-	path, err := config.StatePath("instance-id")
-	if err != nil {
-		return provider.Owner{}, err
-	}
-	id, err := state.InstanceID(path)
+	id, err := state.InstanceID(dirs.StatePath("instance-id"))
 	if err != nil {
 		return provider.Owner{}, err
 	}

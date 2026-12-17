@@ -9,24 +9,17 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/service"
 )
 
-func serviceCmd(run service.Systemctl) *cobra.Command {
+func serviceCmd(run service.Systemctl, configDir string) *cobra.Command {
 	var name string
 	cmd := &cobra.Command{
 		Use:   "service",
 		Short: "Run trireme serve as a systemd user service",
 	}
 	cmd.PersistentFlags().StringVar(&name, "name", "trireme", "Name of the systemd unit")
-	unitDir := func() (string, error) {
-		home, err := config.Home()
-		if err != nil {
-			return "", err
-		}
-		return filepath.Join(home, "systemd", "user"), nil
-	}
+	unitDir := filepath.Join(configDir, "systemd", "user")
 
 	install := &cobra.Command{
 		Use:   "install [-- serve flags]",
@@ -57,11 +50,7 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 				}
 			}
 			u := service.Unit{Name: name, Exec: service.Exec(exe, home), Args: args, Env: env}
-			dir, err := unitDir()
-			if err != nil {
-				return err
-			}
-			unitPath, err := service.Install(cmd.Context(), run, dir, u)
+			unitPath, err := service.Install(cmd.Context(), run, unitDir, u)
 			if err != nil {
 				return err
 			}
@@ -78,11 +67,7 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 		Short: "Stop the service, disable it and remove it",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			dir, err := unitDir()
-			if err != nil {
-				return err
-			}
-			if err := service.Uninstall(cmd.Context(), run, dir, name); err != nil {
+			if err := service.Uninstall(cmd.Context(), run, unitDir, name); err != nil {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Stopped %s and removed it.\n", name)

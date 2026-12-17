@@ -51,12 +51,8 @@ type Provider struct {
 	forwards map[string]*forward
 }
 
-func Open(cfg config.Boat, client *http.Client, owner provider.Owner, log io.Writer) (*Provider, error) {
-	home, err := config.Home()
-	if err != nil {
-		return nil, err
-	}
-	token, err := Token(home)
+func Open(cfg config.Boat, configDir string, client *http.Client, owner provider.Owner, log io.Writer) (*Provider, error) {
+	token, err := Token(configDir)
 	if err != nil {
 		return nil, err
 	}

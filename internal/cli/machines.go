@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/state"
 )
 
@@ -18,13 +19,13 @@ func machinesCmd(d deps) *cobra.Command {
 		Short: "List the machines in the pool",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return machines(cmd.Context(), d.now(), cmd.OutOrStdout())
+			return machines(cmd.Context(), d.dirs, d.now(), cmd.OutOrStdout())
 		},
 	}
 }
 
-func machines(ctx context.Context, now time.Time, out io.Writer) error {
-	store, ok, err := openState()
+func machines(ctx context.Context, dirs config.Dirs, now time.Time, out io.Writer) error {
+	store, ok, err := openState(dirs)
 	if err != nil {
 		return err
 	}

@@ -67,7 +67,7 @@ func (e *Engine) backoffUntil(ctx context.Context, ev state.Event) (time.Time, e
 	return last.Add(min(backoffBase<<min(n-1, 10), backoffMax)), nil
 }
 
-func (e *Engine) launch(ctx context.Context, rec state.Machine, machine config.Machine, provisionTimeout time.Duration) {
+func (e *Engine) launch(ctx context.Context, rec state.Machine, machine config.Boat, provisionTimeout time.Duration) {
 	started := e.opts.Now()
 	if err := e.bringUp(ctx, &rec, machine, provisionTimeout); err != nil {
 		kind := KindFailed
@@ -83,7 +83,7 @@ func (e *Engine) launch(ctx context.Context, rec state.Machine, machine config.M
 		rec.Name, rec.ProviderID, e.opts.Now().Sub(started).Round(time.Second)))
 }
 
-func (e *Engine) bringUp(ctx context.Context, rec *state.Machine, machine config.Machine, provisionTimeout time.Duration) error {
+func (e *Engine) bringUp(ctx context.Context, rec *state.Machine, machine config.Boat, provisionTimeout time.Duration) error {
 	failed := func(stage string, err error) error {
 		return fmt.Errorf("%s of %s failed: %w", stage, rec.Name, err)
 	}

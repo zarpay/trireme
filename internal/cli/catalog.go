@@ -33,18 +33,11 @@ func catalogCmd(d deps) *cobra.Command {
 }
 
 func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
-	path, err := config.CachePath("catalog.json")
-	if err != nil {
-		return err
-	}
+	path := d.dirs.CachePath("catalog.json")
 	failed := func(err error) error {
 		return fmt.Errorf("catalog refresh failed: %w (%s)", err, lastGood(path))
 	}
-	layers, err := config.Default()
-	if err != nil {
-		return failed(err)
-	}
-	p, err := openBoat(d, layers, provider.Owner{}, io.Discard)
+	p, err := openBoat(d, config.Default(d.dirs.Config), provider.Owner{}, io.Discard)
 	if err != nil {
 		return failed(err)
 	}
@@ -66,7 +59,7 @@ func openBoat(d deps, layers config.Layers, owner provider.Owner, log io.Writer)
 	if err != nil {
 		return nil, err
 	}
-	p, err := boat.Open(cfg.Boat, d.client, owner, log)
+	p, err := boat.Open(cfg.Boat, d.dirs.Config, d.client, owner, log)
 	if err != nil {
 		return nil, fmt.Errorf("boat: %w", err)
 	}

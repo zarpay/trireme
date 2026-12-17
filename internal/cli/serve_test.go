@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/state"
 )
 
@@ -48,18 +47,9 @@ func dryRun(t *testing.T, e *env) {
 	}
 }
 
-func statePath(t *testing.T, name string) string {
+func openStore(t *testing.T, e *env) *state.Store {
 	t.Helper()
-	path, err := config.StatePath(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-func openStore(t *testing.T) *state.Store {
-	t.Helper()
-	store, err := state.Open(statePath(t, "trireme.db"))
+	store, err := state.Open(e.dirs.StatePath("trireme.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +61,7 @@ func TestServe(t *testing.T) {
 	for _, args := range [][]string{{"serve", "--dry-run"}, {"serve"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			e := setupServe(t)
-			unlock, err := state.Lock(statePath(t, "trireme.lock"))
+			unlock, err := state.Lock(e.dirs.StatePath("trireme.lock"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -98,9 +88,9 @@ func TestStatus(t *testing.T) {
 		},
 		{
 			name: "abandoned machine",
-			prepare: func(t *testing.T, _ *env) {
+			prepare: func(t *testing.T, e *env) {
 				m := state.Machine{Name: "trireme-you-x3k", Provider: "boat", Type: "small", ProviderID: "bx_x3k", State: state.MachineAbandoned, CreatedAt: noon, UpdatedAt: noon}
-				if err := openStore(t).AddMachine(context.Background(), m); err != nil {
+				if err := openStore(t, e).AddMachine(context.Background(), m); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -169,7 +159,7 @@ func TestLogs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			e := setupServe(t)
 			if tt.saved {
-				err := openStore(t).SaveProvisionLog(context.Background(), state.ProvisionLog{
+				err := openStore(t, e).SaveProvisionLog(context.Background(), state.ProvisionLog{
 					Machine:   "trireme-you-x3k",
 					StartedAt: noon,
 					EndedAt:   noon.Add(12 * time.Second),
