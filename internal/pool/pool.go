@@ -133,9 +133,6 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 			return res, err
 		}
 	}
-	if err := e.opts.Jobs.Check(ctx); err != nil {
-		return res, err
-	}
 	// Machines bill while they run, so retiring them does not wait for a
 	// config or a catalogue that planning needs.
 	if !e.opts.DryRun {

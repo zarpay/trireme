@@ -39,9 +39,6 @@ type Worker struct {
 type Shell func(ctx context.Context, script string) ([]byte, error)
 
 type Adapter interface {
-	// Check says why the job system no longer runs a version Trireme
-	// supports. Trireme acts on it only while Check passes.
-	Check(ctx context.Context) error
 	Work(ctx context.Context) ([]Work, error)
 	Workers(ctx context.Context) ([]Worker, error)
 	// Admits says whether work with r would start on a fresh machine with

@@ -8,17 +8,11 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/zarpay/trireme/internal/jobsystem"
-)
-
-var (
-	TestedVersions            = []string{"0.1.6", "0.2.0"}
-	TestedCoordinatorVersions = []string{"0.1.2", "0.2.0"}
 )
 
 type Runner func(ctx context.Context, args ...string) ([]byte, error)
@@ -37,50 +31,11 @@ func Command(bin string) Runner {
 }
 
 type Adapter struct {
-	run                Runner
-	Version            string
-	CoordinatorVersion string
+	run Runner
 }
 
-func New(ctx context.Context, run Runner) (*Adapter, error) {
-	version, coordinator, err := supported(ctx, run)
-	if err != nil {
-		return nil, err
-	}
-	return &Adapter{run: run, Version: version, CoordinatorVersion: coordinator}, nil
-}
-
-// Check says why Takt or its coordinator no longer runs a tested version,
-// as after an upgrade while Trireme runs.
-func (a *Adapter) Check(ctx context.Context) error {
-	_, _, err := supported(ctx, a.run)
-	return err
-}
-
-func supported(ctx context.Context, run Runner) (version, coordinator string, err error) {
-	out, err := run(ctx, "version", "--json")
-	if err != nil {
-		return "", "", err
-	}
-	var v struct {
-		Version     string `json:"version"`
-		Coordinator *struct {
-			Version string `json:"version"`
-		} `json:"coordinator"`
-	}
-	if err := json.Unmarshal(out, &v); err != nil {
-		return "", "", fmt.Errorf("reading takt version: %w", err)
-	}
-	if !slices.Contains(TestedVersions, v.Version) {
-		return "", "", fmt.Errorf("takt %s is not supported: Trireme is tested with takt %s", v.Version, strings.Join(TestedVersions, ", "))
-	}
-	if v.Coordinator == nil || v.Coordinator.Version == "" {
-		return "", "", fmt.Errorf("takt %s reached no coordinator: is it running?", v.Version)
-	}
-	if !slices.Contains(TestedCoordinatorVersions, v.Coordinator.Version) {
-		return "", "", fmt.Errorf("the Takt coordinator runs %s, which is not supported: Trireme is tested with coordinators on %s", v.Coordinator.Version, strings.Join(TestedCoordinatorVersions, ", "))
-	}
-	return v.Version, v.Coordinator.Version, nil
+func New(run Runner) *Adapter {
+	return &Adapter{run: run}
 }
 
 type status struct {

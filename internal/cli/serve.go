@@ -74,33 +74,14 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 	}
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
-	// Exiting would leave the machines of an earlier run to the provider's
-	// stop, mid-job, so serve keeps them alive until Takt can be used.
-	jobs, err := takt.New(ctx, d.takt)
-	waiting := pool.New(opts)
-	for said := ""; err != nil; {
-		if err.Error() != said {
-			print(errOut, "takt cannot be used: %v; keeping machines alive and trying again every %s\n", err, every)
-			said = err.Error()
-		}
-		if err := waiting.KeepAlive(ctx); err != nil {
-			print(errOut, "keeping machines alive failed: %v\n", err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
-		jobs, err = takt.New(ctx, d.takt)
-	}
-	opts.Jobs = jobs
+	opts.Jobs = takt.New(d.takt)
 	engine := pool.New(opts)
 	defer engine.Wait()
 	mode := "launching machines"
 	if dryRun {
 		mode = "dry run"
 	}
-	started := fmt.Sprintf("%s against takt %s, coordinator %s", mode, jobs.Version, jobs.CoordinatorVersion)
+	started := mode
 	if err := engine.Start(ctx, started); err != nil {
 		return err
 	}

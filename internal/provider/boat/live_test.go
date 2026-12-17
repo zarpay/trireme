@@ -37,10 +37,7 @@ func TestLive_LaunchEnlistRetire(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
-	jobs, err := takt.New(ctx, takt.Command("takt"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	jobs := takt.New(takt.Command("takt"))
 	host, err := os.Hostname()
 	if err != nil {
 		t.Fatal(err)

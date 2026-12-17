@@ -1,1 +1,0 @@
-takt: jobs off on trireme-hans-r1 since 19:58: Takt runs nothing there and doesn't sleep or wake it; nothing was running there. takt machine set trireme-hans-r1 --jobs on lets it run jobs again

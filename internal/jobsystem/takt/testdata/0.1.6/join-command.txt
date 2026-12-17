@@ -1,5 +1,0 @@
-Run this on a Linux or macOS machine to join it.
-
-sh -c "$(curl -fsSk https://127.0.0.1:7743/install)" takt-install --token tkj_secret
-
-Or on a Windows machine, in PowerShell...
