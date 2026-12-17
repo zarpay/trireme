@@ -72,11 +72,22 @@ func currentOwner() (provider.Owner, error) {
 	if err != nil {
 		return provider.Owner{}, fmt.Errorf("reading the host name: %w", err)
 	}
-	id, err := state.InstanceID(config.StatePath("instance-id"))
+	id, err := state.InstanceID(config.StatePath("instance-id"), machineID())
 	if err != nil {
 		return provider.Owner{}, err
 	}
 	return provider.Owner{User: u.Username, Host: host, Instance: id}, nil
+}
+
+// machineID is systemd's id of this host. A box made from an image gets its
+// own unless the image kept it. Without one, Trireme cannot tell a copy of
+// its state folder, and skips that check.
+func machineID() string {
+	data, err := os.ReadFile("/etc/machine-id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 // providerKinds opens each provider Trireme knows, by its name in

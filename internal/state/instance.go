@@ -18,7 +18,23 @@ var instancePattern = regexp.MustCompile(`^[a-z0-9]{8,64}$`)
 // first time. A lost or changed id leaves every machine labelled with the
 // old one without an owner, so an unreadable file is an error, not a reason
 // to make a new id.
-func InstanceID(path string) (string, error) {
+//
+// A copy of the state folder, as in a snapshot of the box, would share the
+// id and the records with the Trireme it came from, and each would delete
+// the other's machines. So the id is kept with host, which a copy does not
+// share, and a different host is an error. An empty host skips that check.
+func InstanceID(path, host string) (string, error) {
+	id, err := instanceID(path)
+	if err != nil {
+		return "", err
+	}
+	if err := sameHost(path, host); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func instanceID(path string) (string, error) {
 	id, err := readInstanceID(path)
 	if !errors.Is(err, fs.ErrNotExist) {
 		return id, err
@@ -58,4 +74,30 @@ func readInstanceID(path string) (string, error) {
 		return "", fmt.Errorf("%s holds no instance id: restore it from a backup, as machines carry the id Trireme had", path)
 	}
 	return id, nil
+}
+
+// sameHost compares host with the one kept beside the id at path, and
+// keeps host there the first time.
+func sameHost(path, host string) error {
+	if host == "" {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	kept := filepath.Join(dir, "host-id")
+	data, err := os.ReadFile(kept)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := os.WriteFile(kept, []byte(host+"\n"), 0o644); err != nil {
+			return fmt.Errorf("writing the host id: %w", err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading the host id: %w", err)
+	}
+	if was := strings.TrimSpace(string(data)); was != host {
+		return fmt.Errorf("%s was made on another host (machine id %s, this one is %s): it is a copy, and its machines belong to the Trireme it was copied from. "+
+			"So that this Trireme gets its own id and records, remove %s, %s and %s",
+			dir, was, host, path, kept, filepath.Join(dir, "trireme.db"))
+	}
+	return nil
 }
