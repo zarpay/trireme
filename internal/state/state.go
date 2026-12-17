@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS machines (
 	state       TEXT NOT NULL,
 	created_at  TEXT NOT NULL,
 	updated_at  TEXT NOT NULL,
-	busy_at     TEXT NOT NULL DEFAULT ''
+	busy_at     TEXT NOT NULL DEFAULT '',
+	failed_at   TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -258,6 +259,9 @@ type Machine struct {
 	// BusyAt is when the machine last ran work, as far as Trireme saw.
 	// Zero means it has run none.
 	BusyAt time.Time
+	// FailedAt is when the machine first failed since it was last ready.
+	// Zero means it has not failed.
+	FailedAt time.Time
 }
 
 // IdleSince is when a ready machine last ran work or became ready.
@@ -275,7 +279,7 @@ func (s *Store) AddMachine(ctx context.Context, m Machine) error {
 		`INSERT INTO machines (name, provider, type, provider_id, config, state, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT (name) DO UPDATE SET provider = excluded.provider, type = excluded.type,
-		   provider_id = excluded.provider_id, config = excluded.config, state = excluded.state, busy_at = '',
+		   provider_id = excluded.provider_id, config = excluded.config, state = excluded.state, busy_at = '', failed_at = '',
 		   created_at = excluded.created_at, updated_at = excluded.updated_at
 		 WHERE machines.state = 'retired'`,
 		m.Name, m.Provider, m.Type, m.ProviderID, m.Config, m.State, formatTime(m.CreatedAt), formatTime(m.UpdatedAt))
@@ -289,11 +293,14 @@ func (s *Store) AddMachine(ctx context.Context, m Machine) error {
 }
 
 // SetMachine moves a machine to state. An empty providerID keeps the one
-// on record.
+// on record. The first move to failed sets FailedAt, and only a move to
+// ready clears it, so steps between failures keep the first failure time.
 func (s *Store) SetMachine(ctx context.Context, name, state, providerID string, at time.Time) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE machines SET state = ?, provider_id = CASE WHEN ? = '' THEN provider_id ELSE ? END, updated_at = ? WHERE name = ?`,
-		state, providerID, providerID, formatTime(at), name)
+		`UPDATE machines SET state = ?1, provider_id = CASE WHEN ?2 = '' THEN provider_id ELSE ?2 END, updated_at = ?3,
+		   failed_at = CASE WHEN ?1 = 'ready' THEN '' WHEN ?1 = 'failed' AND failed_at = '' THEN ?3 ELSE failed_at END
+		 WHERE name = ?4`,
+		state, providerID, formatTime(at), name)
 	if err != nil {
 		return fmt.Errorf("updating machine %s: %w", name, err)
 	}
@@ -321,7 +328,7 @@ func (s *Store) MachineNamed(ctx context.Context, name string) (Machine, bool, e
 }
 
 func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Machine, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config, state, created_at, updated_at, busy_at FROM machines `+where, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config, state, created_at, updated_at, busy_at, failed_at FROM machines `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading machines: %w", err)
 	}
@@ -329,8 +336,8 @@ func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Mach
 	machines := []Machine{}
 	for rows.Next() {
 		var m Machine
-		var created, updated, busy string
-		if err := rows.Scan(&m.Name, &m.Provider, &m.Type, &m.ProviderID, &m.Config, &m.State, &created, &updated, &busy); err != nil {
+		var created, updated, busy, failed string
+		if err := rows.Scan(&m.Name, &m.Provider, &m.Type, &m.ProviderID, &m.Config, &m.State, &created, &updated, &busy, &failed); err != nil {
 			return nil, fmt.Errorf("reading machines: %w", err)
 		}
 		if m.CreatedAt, err = parseTime(created); err != nil {
@@ -341,6 +348,11 @@ func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Mach
 		}
 		if busy != "" {
 			if m.BusyAt, err = parseTime(busy); err != nil {
+				return nil, fmt.Errorf("reading machines: %w", err)
+			}
+		}
+		if failed != "" {
+			if m.FailedAt, err = parseTime(failed); err != nil {
 				return nil, fmt.Errorf("reading machines: %w", err)
 			}
 		}

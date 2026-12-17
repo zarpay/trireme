@@ -196,7 +196,7 @@ func (e *Engine) keepAlive(ctx context.Context, now time.Time) error {
 		// A failed machine is kept alive only while it may run a job, so
 		// that one Trireme cannot delete still stops at its TTL.
 		if r.State == state.MachineFailed {
-			if now.Sub(r.UpdatedAt) >= abandonAfter {
+			if now.Sub(r.FailedAt) >= abandonAfter {
 				continue
 			}
 			if !readBusy {

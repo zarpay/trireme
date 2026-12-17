@@ -688,6 +688,33 @@ func TestReconcile_DropsAnAbandonedMachineOnceItsTTLStopsIt(t *testing.T) {
 	}
 }
 
+const abandonWithin = 24*time.Hour + 5*time.Minute
+
+func TestDeleteFailed_CountsFromTheFirstFailureAcrossARestart(t *testing.T) {
+	w := newLiveWorld(t, "[machines]\nretire_idle_after = \"30m\"\n")
+	name := w.ready()
+	w.provider.deleteErr = errors.New("the API key may not delete")
+	w.advance(time.Hour)
+	w.pass()
+	failedAt := w.time()
+
+	w.advance(12 * time.Hour)
+	if err := w.store.SetMachine(context.Background(), name, state.MachineDraining, "", w.time()); err != nil {
+		t.Fatal(err)
+	}
+	w.restart()
+	if err := w.engine.Start(context.Background(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	for w.time().Sub(failedAt) < abandonWithin {
+		w.advance(5 * time.Minute)
+		_, _ = w.engine.Pass(context.Background())
+	}
+	if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineAbandoned {
+		t.Fatalf("machines = %+v 24 hours after the first failure, want it abandoned", ms)
+	}
+}
+
 func TestReconcile_GivesUpAnOfflineMachineItKeeps(t *testing.T) {
 	tests := []struct {
 		name    string

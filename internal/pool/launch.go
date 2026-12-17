@@ -457,16 +457,10 @@ func (e *Engine) retired(ctx context.Context, ev state.Event, name, detail strin
 	e.report(ctx, ev)
 }
 
-// deleteFailed records the machine failed. A machine failed already keeps
-// the time it first failed, which abandonAfter counts from.
 func (e *Engine) deleteFailed(ctx context.Context, ev state.Event, rec state.Machine, err error) {
 	ev.At, ev.Kind = e.opts.Now(), KindDeleteFailed
 	ev.Detail = fmt.Sprintf("could not delete %s: %v; trying again in %s", rec.Name, err, retryDeleteAfter)
-	since := ev.At
-	if rec.State == state.MachineFailed {
-		since = rec.UpdatedAt
-	}
-	if setErr := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineFailed, rec.ProviderID, since); setErr != nil {
+	if setErr := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineFailed, rec.ProviderID, ev.At); setErr != nil {
 		ev.Detail += fmt.Sprintf("; recording that failed too: %v", setErr)
 	}
 	e.report(ctx, ev)
@@ -513,8 +507,8 @@ func (e *Engine) deleteFailedMachines(ctx context.Context, now time.Time) error 
 			continue
 		}
 		failed[r.Name] = true
-		if now.Sub(r.UpdatedAt) >= abandonAfter {
-			e.abandon(ctx, now, r, fmt.Sprintf("%s could not be deleted for %s", r.Name, now.Sub(r.UpdatedAt).Round(time.Minute)))
+		if now.Sub(r.FailedAt) >= abandonAfter {
+			e.abandon(ctx, now, r, fmt.Sprintf("%s could not be deleted for %s", r.Name, now.Sub(r.FailedAt).Round(time.Minute)))
 			continue
 		}
 		if now.Sub(r.UpdatedAt) < retryDeleteAfter || now.Sub(e.deleteTried[r.Name]) < retryDeleteAfter {
