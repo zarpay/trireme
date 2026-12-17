@@ -36,6 +36,11 @@ func serveCmd(d deps) *cobra.Command {
 }
 
 func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, errOut io.Writer) error {
+	unlock, err := state.Lock(config.StatePath("trireme.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	jobs, err := takt.New(ctx, d.takt)
 	if err != nil {
 		return err

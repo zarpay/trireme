@@ -99,6 +99,23 @@ func TestServe_RefusesAnUntestedTakt(t *testing.T) {
 	}
 }
 
+func TestServe_RefusesASecondServeOnTheSameRecords(t *testing.T) {
+	e := setupServe(t)
+	unlock, err := state.Lock(config.StatePath("trireme.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	for _, args := range [][]string{{"serve", "--dry-run"}, {"serve"}} {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, err := e.runWith(t, ctx, "0.2.0", args...)
+		cancel()
+		if err == nil || !strings.Contains(err.Error(), "another trireme serve") {
+			t.Errorf("%v: error = %v, want it refused", args, err)
+		}
+	}
+}
+
 func TestStatus_ShowsWhatServeDecided(t *testing.T) {
 	e := setupServe(t)
 	out, err := e.runWith(t, context.Background(), "0.2.0", "status")
