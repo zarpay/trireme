@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -287,13 +288,22 @@ func expand(key, value, root string, env map[string]string, keep []string) (stri
 			return root
 		case name == "config_root":
 			problem = fmt.Errorf("%s uses {{config_root}}, but a variable has no folder", key)
+		case name == "git.main_root" && root != "":
+			out, err := exec.Command("git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
+			if err != nil {
+				problem = fmt.Errorf("%s uses {{git.main_root}}, but %s is not in a git repository", key, root)
+				return match
+			}
+			return filepath.Dir(strings.TrimSpace(string(out)))
+		case name == "git.main_root":
+			problem = fmt.Errorf("%s uses {{git.main_root}}, but a variable has no folder", key)
 		case isEnv:
 			if v, ok := env[envName]; ok {
 				return v
 			}
 			problem = fmt.Errorf("%s uses %s, but %s is not set", key, match, envName)
 		default:
-			known := []string{"{{config_root}}", "{{env.NAME}}"}
+			known := []string{"{{config_root}}", "{{git.main_root}}", "{{env.NAME}}"}
 			for _, k := range keep {
 				known = append(known, "{{"+k+"}}")
 			}

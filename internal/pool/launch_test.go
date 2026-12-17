@@ -3,6 +3,8 @@ package pool_test
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"reflect"
 	"slices"
 	"strings"
@@ -19,6 +21,7 @@ func TestEngine_Launch(t *testing.T) {
 	tests := []struct {
 		name          string
 		files         map[string]string
+		git           string
 		env           []string
 		source        string
 		missing       bool
@@ -35,6 +38,20 @@ func TestEngine_Launch(t *testing.T) {
 			source:        "core/mobile",
 			wantImage:     "core",
 			wantProvision: "seed core-mirror trireme-hans-r1 boat small from {dir}/core",
+		},
+		{
+			name:          "main checkout",
+			git:           "git init -q core && git -C core commit -q --allow-empty -m root",
+			files:         map[string]string{"core/trireme.toml": "[providers.boat]\nprovision = \"seed {{git.main_root}}\"\n"},
+			source:        "core/mobile",
+			wantProvision: "seed {dir}/core",
+		},
+		{
+			name:          "git worktree",
+			git:           "git init -q core && git -C core commit -q --allow-empty -m root && git -C core worktree add -q ../wt",
+			files:         map[string]string{"wt/trireme.toml": "[providers.boat]\nprovision = \"seed {{git.main_root}}\"\n"},
+			source:        "wt/mobile",
+			wantProvision: "seed {dir}/core",
 		},
 		{
 			name:          "user file over the system file",
@@ -80,6 +97,14 @@ func TestEngine_Launch(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			w := newWorld(t, "", false)
 			w.env = tt.env
+			if tt.git != "" {
+				cmd := exec.Command("sh", "-c", tt.git)
+				cmd.Dir = w.dir
+				cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("%s: %v\n%s", tt.git, err, out)
+				}
+			}
 			for name, content := range tt.files {
 				w.write(name, content)
 			}

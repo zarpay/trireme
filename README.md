@@ -133,6 +133,7 @@ trireme logs trireme-you-x3k
 Config values can use templates, as in [mise](https://mise.jdx.dev/templates.html):
 
 - `{{config_root}}`: the folder of the file that set the value
+- `{{git.main_root}}`: the main checkout of the git repository that holds that folder, also when the folder is a worktree
 - `{{env.NAME}}`: the variable `NAME` in Trireme's environment
 - `{{machine.name}}`, `{{machine.provider}}`, `{{machine.type}}`: the machine being launched, in `image` and `provision` only
 
