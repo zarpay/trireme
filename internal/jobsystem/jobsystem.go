@@ -25,7 +25,6 @@ type Work struct {
 
 type Worker struct {
 	Name        string
-	State       string
 	Online      bool
 	RunningJobs int
 	// OfflineSince is when the job system lost the worker. Zero while it
@@ -42,6 +41,9 @@ type Shell func(ctx context.Context, script string) ([]byte, error)
 type Adapter interface {
 	Work(ctx context.Context) ([]Work, error)
 	Workers(ctx context.Context) ([]Worker, error)
+	// Admits says whether work with r would start on a fresh machine with
+	// this much memory, as its system sees it, and this many vCPUs.
+	Admits(r Requirements, memoryMB, vcpu int) bool
 	// CheckName says why the job system would refuse a worker name.
 	CheckName(name string) error
 	// CoordinatorPort is the port on this host that workers dial.

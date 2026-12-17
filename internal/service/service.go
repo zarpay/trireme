@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/zarpay/trireme/internal/config"
 )
 
 // marker is how Trireme knows a unit file is its own, so that it never
@@ -79,15 +81,8 @@ WantedBy=default.target
 }
 
 // Dir is where systemd looks for the user's own units.
-func Dir() (string, error) {
-	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
-		return filepath.Join(d, "systemd", "user"), nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".config", "systemd", "user"), nil
+func Dir() string {
+	return filepath.Join(config.Home(), "systemd", "user")
 }
 
 // Install writes u into dir, enables it and starts it, or restarts it if it

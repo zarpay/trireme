@@ -34,12 +34,6 @@ const (
 	catalogMaxAge     = 24 * time.Hour
 	catalogRetryAfter = time.Hour
 
-	// Measured on Boat's small, default and large types (2026-12-16): the
-	// kernel shows at most 95% of the nominal memory, and the system with a
-	// Takt worker holds up to 1.3 GB of that on a fresh machine.
-	visibleMemoryShare = 0.95
-	systemMemoryMB     = 1280
-
 	// The job system does not always say that only room holds work (Takt
 	// says so only when several machines could run it), so other waiting
 	// work counts once it has had time to start.
@@ -161,7 +155,7 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 			continue
 		}
 
-		needs := describeNeeds(w.Requirements)
+		needs := Needs(w.Requirements)
 		noRoom := "job system: " + w.Reason
 		if w.Reason == "" {
 			noRoom = fmt.Sprintf("waited %s", now.Sub(w.WaitingSince).Round(time.Second))
@@ -178,7 +172,7 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 			}
 			continue
 		}
-		t, prov, ok := cheapest(cat, cfg, w.Requirements)
+		t, prov, ok := e.cheapest(cat, cfg, w.Requirements)
 		var until time.Time
 		var machine config.Machine
 		if ok {
@@ -233,7 +227,7 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 		}
 		res.Pass.Waiting = append(res.Pass.Waiting, waiting)
 		if launched {
-			if err := launcher.start(ctx, event, machine, cfg.Source()); err != nil {
+			if err := launcher.start(ctx, event, machine); err != nil {
 				return res, err
 			}
 			res.Recorded = append(res.Recorded, event)
@@ -283,7 +277,7 @@ func (e *Engine) recordUnlessRepeated(ctx context.Context, ev state.Event, res *
 // launch with the config of work from no project.
 func (e *Engine) keepMin(ctx context.Context, now time.Time, cfg config.Config, cat catalog.Catalog, l *launcher, up int, res *Result) error {
 	for ; up < cfg.Machines.Min; up++ {
-		t, prov, ok := cheapest(cat, cfg, jobsystem.Requirements{})
+		t, prov, ok := e.cheapest(cat, cfg, jobsystem.Requirements{})
 		if !ok {
 			return nil
 		}
@@ -295,27 +289,22 @@ func (e *Engine) keepMin(ctx context.Context, now time.Time, cfg config.Config, 
 		ev := state.Event{At: now, Kind: KindPlanLaunch, Provider: prov, Type: t.Name, Config: machine.Key(),
 			Detail: fmt.Sprintf("machines.min = %d, and %d are up; %s %s is the cheapest type, at $%.3f/h", cfg.Machines.Min, up, prov, t.Name, t.HourlyUSD)}
 		if e.opts.DryRun {
-			if recorded, err := e.recordIfChanged(ctx, ev); err != nil || !recorded {
+			if err := e.recordUnlessRepeated(ctx, ev, res); err != nil {
 				return err
 			}
-			res.Recorded = append(res.Recorded, ev)
 			continue
 		}
 		name, err := l.name(ctx, cfg, prov, t.Name)
 		var refused *nameRefusedError
 		if errors.As(err, &refused) {
 			ev.Kind, ev.Detail = KindNameRefused, fmt.Sprintf("machines.min = %d; %v", cfg.Machines.Min, err)
-			if recorded, err := e.recordIfChanged(ctx, ev); err != nil || !recorded {
-				return err
-			}
-			res.Recorded = append(res.Recorded, ev)
-			return nil
+			return e.recordUnlessRepeated(ctx, ev, res)
 		}
 		if err != nil {
 			return err
 		}
 		ev.Kind, ev.Machine = KindLaunch, name
-		if err := l.start(ctx, ev, machine, cfg.Source()); err != nil {
+		if err := l.start(ctx, ev, machine); err != nil {
 			return err
 		}
 		res.Recorded = append(res.Recorded, ev)
@@ -365,7 +354,7 @@ func (e *Engine) catalog(ctx context.Context, now time.Time, res *Result) (catal
 }
 
 // cheapest picks the cheapest type that fits, among the providers cfg has.
-func cheapest(cat catalog.Catalog, cfg config.Config, r jobsystem.Requirements) (provider.MachineType, string, bool) {
+func (e *Engine) cheapest(cat catalog.Catalog, cfg config.Config, r jobsystem.Requirements) (provider.MachineType, string, bool) {
 	var best provider.MachineType
 	bestProvider := ""
 	for name, types := range cat.Providers {
@@ -373,7 +362,7 @@ func cheapest(cat catalog.Catalog, cfg config.Config, r jobsystem.Requirements) 
 			continue
 		}
 		for _, t := range types {
-			if !fits(t, r) {
+			if !e.fits(t, r) {
 				continue
 			}
 			if bestProvider == "" || t.HourlyUSD < best.HourlyUSD || (t.HourlyUSD == best.HourlyUSD && name+t.Name < bestProvider+best.Name) {
@@ -384,21 +373,10 @@ func cheapest(cat catalog.Catalog, cfg config.Config, r jobsystem.Requirements) 
 	return best, bestProvider, bestProvider != ""
 }
 
-func fits(t provider.MachineType, r jobsystem.Requirements) bool {
+func (e *Engine) fits(t provider.MachineType, r jobsystem.Requirements) bool {
 	return t.Available &&
-		t.VCPU >= r.Cores &&
-		usableMemoryMB(t) >= r.MemoryMB &&
-		hasTraits(t.Traits, r.Traits)
-}
-
-// usableMemoryMB is the most a job may ask for and still start on a fresh
-// machine of type t. Takt starts a job only when the free memory covers it
-// plus a headroom it keeps for the system: 5% of the machine's memory, at
-// least 512 MB and at most 2 GB.
-func usableMemoryMB(t provider.MachineType) int {
-	total := int(float64(t.MemoryGB*1024) * visibleMemoryShare)
-	headroom := min(max(total/20, 512), 2048)
-	return total - systemMemoryMB - headroom
+		hasTraits(t.Traits, r.Traits) &&
+		e.opts.Jobs.Admits(r, t.MemoryMB, t.VCPU)
 }
 
 func hasTraits(have, want []string) bool {
@@ -410,15 +388,15 @@ func hasTraits(have, want []string) bool {
 	return true
 }
 
-func describeNeeds(r jobsystem.Requirements) string {
-	s := fmt.Sprintf("%s, %s memory", Cores(r.Cores), formatMB(r.MemoryMB))
+func Needs(r jobsystem.Requirements) string {
+	s := fmt.Sprintf("%s, %s memory", cores(r.Cores), formatMB(r.MemoryMB))
 	if len(r.Traits) > 0 {
 		s += ", " + strings.Join(r.Traits, ", ")
 	}
 	return s
 }
 
-func Cores(n int) string {
+func cores(n int) string {
 	if n == 1 {
 		return "1 core"
 	}

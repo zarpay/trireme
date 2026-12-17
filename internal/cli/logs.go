@@ -5,14 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"os"
 	"time"
 
 	"github.com/spf13/cobra"
-
-	"github.com/zarpay/trireme/internal/config"
-	"github.com/zarpay/trireme/internal/state"
 )
 
 func logsCmd() *cobra.Command {
@@ -27,13 +22,12 @@ func logsCmd() *cobra.Command {
 }
 
 func logs(ctx context.Context, machine string, out, errOut io.Writer) error {
-	path := config.StatePath("trireme.db")
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-		return errors.New("Trireme has not run yet, so no machine has a log")
-	}
-	store, err := state.Open(path)
+	store, ok, err := openState()
 	if err != nil {
 		return err
+	}
+	if !ok {
+		return errors.New("Trireme has not run yet, so no machine has a log")
 	}
 	defer store.Close()
 	l, ok, err := store.LastProvisionLog(ctx, machine)

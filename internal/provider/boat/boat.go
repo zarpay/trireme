@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,13 +14,17 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/provider"
 )
 
 const (
-	apiURL    = "https://boat.dev/api/v1"
-	limitsURL = apiURL + "/limits"
-	sizesURL  = "https://docs.boat.dev/machines.md"
+	apiURL   = "https://boat.dev/api/v1"
+	sizesURL = "https://docs.boat.dev/machines.md"
+
+	// Measured on Boat's small, default and large types (2026-12-16): the
+	// kernel shows at most 95% of the nominal memory.
+	visibleMemoryShare = 0.95
 )
 
 var ErrSignedOut = errors.New("not signed in to Boat: run `boat login` or set BOAT_API_KEY")
@@ -46,6 +49,33 @@ type Provider struct {
 
 	mu       sync.Mutex
 	forwards map[string]*forward
+}
+
+// Account is Boat's part of [providers.boat].
+type Account struct {
+	Org         string `toml:"org"`
+	Environment string `toml:"environment"`
+}
+
+// Open makes the Boat provider from its config and the user's Boat sign-in.
+func Open(account config.Account, s provider.Setup) (provider.Provider, error) {
+	var a Account
+	if err := account.Decode(&a); err != nil {
+		return nil, err
+	}
+	token, err := Token(config.Home())
+	if err != nil {
+		return nil, err
+	}
+	return New(Options{
+		Org:         a.Org,
+		Environment: a.Environment,
+		Token:       token,
+		Client:      s.Client,
+		User:        s.User,
+		Host:        s.Host,
+		Log:         s.Log,
+	}), nil
 }
 
 func New(opts Options) *Provider {
@@ -119,9 +149,6 @@ type size struct {
 }
 
 func (p *Provider) MachineTypes(ctx context.Context) ([]provider.MachineType, error) {
-	if p.opts.Token == "" {
-		return nil, ErrSignedOut
-	}
 	l, err := p.limits(ctx)
 	if err != nil {
 		return nil, err
@@ -147,7 +174,7 @@ func (p *Provider) MachineTypes(ctx context.Context) ([]provider.MachineType, er
 		t := provider.MachineType{
 			Name:      mt.Type,
 			VCPU:      s.vcpu,
-			MemoryGB:  s.memoryGB,
+			MemoryMB:  int(float64(s.memoryGB*1024) * visibleMemoryShare),
 			HourlyUSD: l.OveragePrices.VMHourDollars * s.listPrice / base.listPrice,
 			Traits:    []string{"linux", "amd64"},
 			Available: mt.Available,
@@ -164,23 +191,15 @@ func (p *Provider) MachineTypes(ctx context.Context) ([]provider.MachineType, er
 }
 
 func (p *Provider) limits(ctx context.Context) (limits, error) {
-	u := limitsURL
-	if p.opts.Org != "" {
-		u += "?" + url.Values{"org": {p.opts.Org}}.Encode()
-	}
-	body, err := p.get(ctx, u, true)
-	if err != nil {
-		return limits{}, fmt.Errorf("limits: %w", err)
-	}
 	var l limits
-	if err := json.Unmarshal(body, &l); err != nil {
+	if err := p.call(ctx, http.MethodGet, "/limits", nil, nil, nil, &l); err != nil {
 		return limits{}, fmt.Errorf("limits: %w", err)
 	}
 	return l, nil
 }
 
 func (p *Provider) sizes(ctx context.Context) (map[string]size, error) {
-	body, err := p.get(ctx, sizesURL, false)
+	body, err := p.get(ctx, sizesURL)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", sizesURL, err)
 	}
@@ -191,13 +210,10 @@ func (p *Provider) sizes(ctx context.Context) (map[string]size, error) {
 	return sizes, nil
 }
 
-func (p *Provider) get(ctx context.Context, u string, auth bool) ([]byte, error) {
+func (p *Provider) get(ctx context.Context, u string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
-	}
-	if auth {
-		req.Header.Set("Authorization", "Bearer "+p.opts.Token)
 	}
 	return p.send(req)
 }

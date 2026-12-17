@@ -175,7 +175,7 @@ func TestLaunch_TakesANameItsOwnRecordLaunched(t *testing.T) {
 	if err := w.store.AddMachine(ctx, state.Machine{Name: "trireme-hans", Provider: "boat", Type: "small", State: state.MachineRetired, CreatedAt: w.now, UpdatedAt: w.now}); err != nil {
 		t.Fatal(err)
 	}
-	w.jobs.workers = append(w.jobs.workers, jobsystem.Worker{Name: "trireme-hans", State: "offline"})
+	w.jobs.workers = append(w.jobs.workers, jobsystem.Worker{Name: "trireme-hans"})
 	w.wait("job", 1, 2048)
 	w.settle()
 

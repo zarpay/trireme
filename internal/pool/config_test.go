@@ -77,7 +77,7 @@ provision = "seed {{env.MIRROR}} {{machine.name}} {{machine.provider}} {{machine
 	if l := w.provisionLog("trireme-hans-r1"); l.Error != "" || !strings.HasPrefix(string(l.Output), "ran seed core-mirror") {
 		t.Errorf("log = %+v", l)
 	}
-	if ms := w.machines(); len(ms) != 1 || ms[0].ConfigSource != project || ms[0].State != state.MachineReady {
+	if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
 		t.Errorf("machines = %+v", ms)
 	}
 }
@@ -205,7 +205,7 @@ func TestConfig_ABrokenProjectHoldsOnlyItsOwnWork(t *testing.T) {
 		{"an unknown template", "[providers.boat]\nprovision = \"echo {{machine.nmae}}\"\n", "providers.boat.provision uses {{machine.nmae}}, an unknown template"},
 		{"an unset variable", "[providers.boat]\nimage = \"{{env.NOT_SET}}\"\n", "providers.boat.image uses {{env.NOT_SET}}, but NOT_SET is not set"},
 		{"a machine template outside image and provision", "[machines]\nname = \"t-{{machine.name}}\"\n", "machines.name uses {{machine.name}}, an unknown template"},
-		{"an account field", "[providers.boat]\norg = \"Other\"\n", "set providers.boat.org and environment in the user config"},
+		{"an account field", "[providers.boat]\norg = \"Other\"\n", "a project sets only image and provision of a provider: set providers.boat.org in the user config"},
 		{"broken TOML", "[providers.boat\n", "toml"},
 	}
 	for _, tt := range tests {

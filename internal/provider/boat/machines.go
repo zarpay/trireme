@@ -42,7 +42,7 @@ func (s sandbox) machine() provider.Machine {
 	if labels == nil {
 		labels = map[string]string{}
 	}
-	return provider.Machine{ID: s.ID, Name: s.Name, Type: s.Type, State: s.State, Labels: labels}
+	return provider.Machine{ID: s.ID, Name: s.Name, Type: s.Type, Labels: labels}
 }
 
 func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (provider.Machine, error) {
@@ -74,7 +74,7 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (provider.Mac
 	if m.ID == "" {
 		return m, fmt.Errorf("creating %s: Boat answered no sandbox id", spec.Name)
 	}
-	if err := p.waitReady(ctx, &m); err != nil {
+	if err := p.waitReady(ctx, m); err != nil {
 		return m, err
 	}
 	if err := p.waitSSH(ctx, m); err != nil {
@@ -83,14 +83,13 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (provider.Mac
 	return m, nil
 }
 
-func (p *Provider) waitReady(ctx context.Context, m *provider.Machine) error {
+func (p *Provider) waitReady(ctx context.Context, m provider.Machine) error {
 	deadline := time.Now().Add(readyTimeout)
 	for {
 		s, err := p.sandbox(ctx, m.ID)
 		if err != nil {
 			return fmt.Errorf("waiting for %s: %w", m.Name, err)
 		}
-		m.State = s.State
 		switch s.State {
 		case "ready", "idle", "running":
 			return nil
@@ -137,11 +136,13 @@ func (p *Provider) List(ctx context.Context, labels map[string]string) ([]provid
 }
 
 func (p *Provider) HasName(ctx context.Context, name string) (bool, error) {
-	found, err := p.list(ctx, url.Values{"name": {name}, "limit": {"1"}})
-	if err != nil {
-		return false, err
+	var page struct {
+		Sandboxes []sandbox `json:"sandboxes"`
 	}
-	return len(found) > 0, nil
+	if err := p.call(ctx, http.MethodGet, "/sandboxes", url.Values{"name": {name}, "limit": {"1"}}, nil, nil, &page); err != nil {
+		return false, fmt.Errorf("listing sandboxes: %w", err)
+	}
+	return len(page.Sandboxes) > 0, nil
 }
 
 func (p *Provider) list(ctx context.Context, q url.Values) ([]provider.Machine, error) {
@@ -160,7 +161,7 @@ func (p *Provider) list(ctx context.Context, q url.Values) ([]provider.Machine, 
 		for _, s := range page.Sandboxes {
 			machines = append(machines, s.machine())
 		}
-		if !page.PageInfo.HasMore || page.PageInfo.NextCursor == nil || q.Get("limit") == "1" {
+		if !page.PageInfo.HasMore || page.PageInfo.NextCursor == nil {
 			return machines, nil
 		}
 		q.Set("cursor", *page.PageInfo.NextCursor)
@@ -181,7 +182,6 @@ func (p *Provider) Delete(ctx context.Context, m provider.Machine) error {
 	if !provider.Owned(s.machine(), p.opts.User, p.opts.Host) {
 		return fmt.Errorf("deleting %s (%s): %w", m.Name, m.ID, provider.ErrNotOwned)
 	}
-	p.Disconnect(m)
 	header := http.Header{"X-Ascii-Confirm-Delete": {m.ID}}
 	if err := p.call(ctx, http.MethodDelete, "/sandboxes/"+m.ID, nil, nil, header, nil); err != nil {
 		return fmt.Errorf("deleting %s (%s): %w", m.Name, m.ID, err)

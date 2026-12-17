@@ -38,10 +38,7 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			dir, err := service.Dir()
-			if err != nil {
-				return err
-			}
+			dir := service.Dir()
 			path, missing := service.SearchPath(exec.LookPath, home)
 			if len(missing) > 0 {
 				fmt.Fprintf(cmd.ErrOrStderr(), "Note: %s is not on your PATH, so the service cannot run it.\n", strings.Join(missing, ", "))
@@ -71,11 +68,7 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 		Short: "Stop the service, disable it and remove it",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			dir, err := service.Dir()
-			if err != nil {
-				return err
-			}
-			if err := service.Uninstall(cmd.Context(), run, dir, name); err != nil {
+			if err := service.Uninstall(cmd.Context(), run, service.Dir(), name); err != nil {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Stopped %s and removed it.\n", name)

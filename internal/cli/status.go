@@ -7,13 +7,13 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/zarpay/trireme/internal/config"
+	"github.com/zarpay/trireme/internal/jobsystem"
 	"github.com/zarpay/trireme/internal/pool"
 	"github.com/zarpay/trireme/internal/state"
 )
@@ -32,14 +32,13 @@ func statusCmd() *cobra.Command {
 }
 
 func status(ctx context.Context, out io.Writer) error {
-	path := config.StatePath("trireme.db")
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-		fmt.Fprintln(out, "Trireme has not run yet. Start it with: trireme serve --dry-run")
-		return nil
-	}
-	store, err := state.Open(path)
+	store, ok, err := openState()
 	if err != nil {
 		return err
+	}
+	if !ok {
+		fmt.Fprintln(out, "Trireme has not run yet. Start it with: trireme serve --dry-run")
+		return nil
 	}
 	defer store.Close()
 
@@ -57,7 +56,7 @@ func status(ctx context.Context, out io.Writer) error {
 		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(w, "WORK\tNEEDS\tWAITING\tSOURCE\tOUTCOME")
 		for _, item := range pass.Waiting {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", item.Work, needs(item), pass.At.Sub(item.WaitingSince).Round(time.Second), item.Source, item.Outcome)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", item.Work, pool.Needs(jobsystem.Requirements{Cores: item.Cores, MemoryMB: item.MemoryMB, Traits: item.Traits}), pass.At.Sub(item.WaitingSince).Round(time.Second), item.Source, item.Outcome)
 		}
 		if err := w.Flush(); err != nil {
 			return err
@@ -80,20 +79,24 @@ func status(ctx context.Context, out io.Writer) error {
 	return nil
 }
 
+func openState() (*state.Store, bool, error) {
+	path := config.StatePath("trireme.db")
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	store, err := state.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	return store, true, nil
+}
+
 func passLabel(p state.Pass) string {
 	label := "last pass at " + p.At.Local().Format("15:04:05")
 	if p.DryRun {
 		label += ", dry run"
 	}
 	return label
-}
-
-func needs(w state.Waiting) string {
-	s := fmt.Sprintf("%s, %.1f GB", pool.Cores(w.Cores), float64(w.MemoryMB)/1024)
-	if len(w.Traits) > 0 {
-		s += ", " + strings.Join(w.Traits, ", ")
-	}
-	return s
 }
 
 func describeEvent(ev state.Event, dryRun bool) string {

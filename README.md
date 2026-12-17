@@ -86,7 +86,7 @@ Like [mise](https://mise.jdx.dev/configuration.html), Trireme reads config in la
 
 Trireme reads the layers again for each waiting job, from the folder Takt says the job came from. A job from a folder without a `trireme.toml`, or from another host, gets the first two layers and the variables. Layers merge one setting at a time: a project that sets only `image` keeps your `provision`.
 
-`org` and `environment` are your account settings, and `machines.min` and `machines.retire_idle_after` are for the whole pool: set them in the first two layers or in variables, not in a project. Machines that `min` keeps up launch with the config of work from no project.
+A project sets only `image` and `provision` of a provider. The rest of a provider's section, such as Boat's `org` and `environment`, is your account, and `machines.min` and `machines.retire_idle_after` are for the whole pool: set them in the first two layers or in variables, not in a project. Machines that `min` keeps up launch with the config of work from no project.
 
 | Variable | Setting |
 | --- | --- |
@@ -98,6 +98,8 @@ Trireme reads the layers again for each waiting job, from the folder Takt says t
 | `TRIREME_PROVIDERS_BOAT_ENVIRONMENT` | `providers.boat.environment` |
 | `TRIREME_PROVIDERS_BOAT_IMAGE` | `providers.boat.image` |
 | `TRIREME_PROVIDERS_BOAT_PROVISION` | `providers.boat.provision` |
+
+Any `TRIREME_PROVIDERS_<NAME>_<KEY>` sets `providers.<name>.<key>`, in lowercase.
 
 ### Image and provisioning
 

@@ -87,9 +87,9 @@ func TestLive_LaunchEnlistRetire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ready := slices.ContainsFunc(workers, func(w jobsystem.Worker) bool { return w.Name == name && w.State == "ready" && w.Online })
-	if !ready {
-		t.Fatalf("%s is not a ready worker: %+v", name, workers)
+	online := slices.ContainsFunc(workers, func(w jobsystem.Worker) bool { return w.Name == name && w.Online })
+	if !online {
+		t.Fatalf("%s is not an online worker: %+v", name, workers)
 	}
 
 	listed, err := p.List(ctx, labels)

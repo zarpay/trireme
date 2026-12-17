@@ -34,7 +34,7 @@ const limitsJSON = `{
 type machineType struct {
 	Name      string  `json:"name"`
 	VCPU      int     `json:"vcpu"`
-	MemoryGB  int     `json:"memory_gb"`
+	MemoryMB  int     `json:"memory_mb"`
 	HourlyUSD float64 `json:"hourly_usd"`
 	Available bool    `json:"available"`
 	Reason    string  `json:"reason"`
@@ -174,10 +174,10 @@ func TestCatalogRefresh_WritesBoatMachineTypes(t *testing.T) {
 	}
 
 	want := []machineType{
-		{Name: "small", VCPU: 2, MemoryGB: 4, HourlyUSD: 0.018, Available: true},
-		{Name: "default", VCPU: 4, MemoryGB: 8, HourlyUSD: 0.036, Available: true},
-		{Name: "large", VCPU: 8, MemoryGB: 16, HourlyUSD: 0.072, Available: true},
-		{Name: "xlarge", VCPU: 16, MemoryGB: 32, HourlyUSD: 0.2, Available: false, Reason: "needs the $100/month plan or higher"},
+		{Name: "small", VCPU: 2, MemoryMB: 3891, HourlyUSD: 0.018, Available: true},
+		{Name: "default", VCPU: 4, MemoryMB: 7782, HourlyUSD: 0.036, Available: true},
+		{Name: "large", VCPU: 8, MemoryMB: 15564, HourlyUSD: 0.072, Available: true},
+		{Name: "xlarge", VCPU: 16, MemoryMB: 31129, HourlyUSD: 0.2, Available: false, Reason: "needs the $100/month plan or higher"},
 	}
 	c := e.catalog(t)
 	if !c.RefreshedAt.Equal(noon) {
@@ -189,7 +189,7 @@ func TestCatalogRefresh_WritesBoatMachineTypes(t *testing.T) {
 	}
 	for i := range want {
 		g, w := got[i], want[i]
-		if g.Name != w.Name || g.VCPU != w.VCPU || g.MemoryGB != w.MemoryGB || g.Available != w.Available || g.Reason != w.Reason || !near(g.HourlyUSD, w.HourlyUSD) {
+		if g.Name != w.Name || g.VCPU != w.VCPU || g.MemoryMB != w.MemoryMB || g.Available != w.Available || g.Reason != w.Reason || !near(g.HourlyUSD, w.HourlyUSD) {
 			t.Errorf("type %d = %+v, want %+v", i, g, w)
 		}
 	}
@@ -215,6 +215,20 @@ func TestCatalogRefresh_WritesBoatMachineTypes(t *testing.T) {
 	}
 	if len(entries) != 1 {
 		t.Errorf("Boat config folder has %d entries, want only config.json", len(entries))
+	}
+}
+
+func TestCatalogRefresh_TakesTheOrgFromAVariable(t *testing.T) {
+	e := setup(t, "")
+	e.signIn(t)
+	t.Setenv("TRIREME_PROVIDERS_BOAT_ORG", "ZAR")
+
+	if _, err := e.run(t, noon); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	if got := e.boat.requests[0].URL.Query().Get("org"); got != "ZAR" {
+		t.Errorf("limits org = %q, want ZAR", got)
 	}
 }
 
@@ -310,7 +324,8 @@ func TestCatalogRefresh_FailsWithoutCatalogue(t *testing.T) {
 		config  string
 		wantErr string
 	}{
-		{name: "no config", wantErr: "add a [providers.boat] section"},
+		{name: "no config", wantErr: "add a [providers.<name>] section"},
+		{name: "an unknown provider", config: "[providers.boot]\n", wantErr: "Trireme knows no provider boot; it knows boat"},
 		{name: "no providers", config: "# empty\n", wantErr: "no providers"},
 		{name: "unknown setting", config: "[providers.boat]\norganisation = \"ZAR\"\n", wantErr: "unknown settings providers.boat.organisation"},
 	}

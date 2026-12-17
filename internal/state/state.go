@@ -16,13 +16,15 @@ import (
 
 const schema = `
 CREATE TABLE IF NOT EXISTS machines (
-	name          TEXT PRIMARY KEY,
-	provider      TEXT NOT NULL,
-	type          TEXT NOT NULL,
-	config_source TEXT NOT NULL DEFAULT '',
-	state         TEXT NOT NULL,
-	created_at    TEXT NOT NULL,
-	updated_at    TEXT NOT NULL
+	name        TEXT PRIMARY KEY,
+	provider    TEXT NOT NULL,
+	type        TEXT NOT NULL,
+	provider_id TEXT NOT NULL DEFAULT '',
+	config      TEXT NOT NULL DEFAULT '',
+	state       TEXT NOT NULL,
+	created_at  TEXT NOT NULL,
+	updated_at  TEXT NOT NULL,
+	busy_at     TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -33,6 +35,7 @@ CREATE TABLE IF NOT EXISTS events (
 	machine  TEXT NOT NULL DEFAULT '',
 	provider TEXT NOT NULL DEFAULT '',
 	type     TEXT NOT NULL DEFAULT '',
+	config   TEXT NOT NULL DEFAULT '',
 	detail   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS events_by_work ON events (work, id);
@@ -61,12 +64,7 @@ CREATE TABLE IF NOT EXISTS last_pass (
 
 // migrations run in order on a database whose user_version is below their
 // position, so a database from an older Trireme gains what it lacks.
-var migrations = []string{
-	`ALTER TABLE machines ADD COLUMN provider_id TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE machines ADD COLUMN busy_at TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE machines ADD COLUMN config TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE events ADD COLUMN config TEXT NOT NULL DEFAULT ''`,
-}
+var migrations = []string{}
 
 // Machine states. Launching, provisioning, enlisting, draining and failed
 // machines exist or may exist at the provider; retired ones are gone.
@@ -244,11 +242,10 @@ func (s *Store) PoolSize(ctx context.Context) (int, error) {
 }
 
 type Machine struct {
-	Name         string
-	Provider     string
-	Type         string
-	ProviderID   string
-	ConfigSource string
+	Name       string
+	Provider   string
+	Type       string
+	ProviderID string
 	// Config is the key of the machine config the machine launched with.
 	// It serves only work with the same key.
 	Config    string
@@ -272,13 +269,13 @@ func (m Machine) IdleSince() time.Time {
 // retired machine, whose launch and retirement stay in the event log.
 func (s *Store) AddMachine(ctx context.Context, m Machine) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO machines (name, provider, type, provider_id, config_source, config, state, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO machines (name, provider, type, provider_id, config, state, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT (name) DO UPDATE SET provider = excluded.provider, type = excluded.type,
-		   provider_id = excluded.provider_id, config_source = excluded.config_source, config = excluded.config, state = excluded.state, busy_at = '',
+		   provider_id = excluded.provider_id, config = excluded.config, state = excluded.state, busy_at = '',
 		   created_at = excluded.created_at, updated_at = excluded.updated_at
 		 WHERE machines.state = 'retired'`,
-		m.Name, m.Provider, m.Type, m.ProviderID, m.ConfigSource, m.Config, m.State, formatTime(m.CreatedAt), formatTime(m.UpdatedAt))
+		m.Name, m.Provider, m.Type, m.ProviderID, m.Config, m.State, formatTime(m.CreatedAt), formatTime(m.UpdatedAt))
 	if err != nil {
 		return fmt.Errorf("recording machine %s: %w", m.Name, err)
 	}
@@ -321,7 +318,7 @@ func (s *Store) MachineNamed(ctx context.Context, name string) (Machine, bool, e
 }
 
 func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Machine, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config_source, config, state, created_at, updated_at, busy_at FROM machines `+where, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config, state, created_at, updated_at, busy_at FROM machines `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading machines: %w", err)
 	}
@@ -330,7 +327,7 @@ func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Mach
 	for rows.Next() {
 		var m Machine
 		var created, updated, busy string
-		if err := rows.Scan(&m.Name, &m.Provider, &m.Type, &m.ProviderID, &m.ConfigSource, &m.Config, &m.State, &created, &updated, &busy); err != nil {
+		if err := rows.Scan(&m.Name, &m.Provider, &m.Type, &m.ProviderID, &m.Config, &m.State, &created, &updated, &busy); err != nil {
 			return nil, fmt.Errorf("reading machines: %w", err)
 		}
 		if m.CreatedAt, err = parseTime(created); err != nil {
@@ -365,21 +362,27 @@ func (s *Store) CountEvents(ctx context.Context, kind string) (int, error) {
 // machine config since the last event of kind reset, and when the newest of
 // them was.
 func (s *Store) Streak(ctx context.Context, provider, typ, config, kind, reset string) (int, time.Time, error) {
-	events, err := s.query(ctx, `WHERE provider = ? AND type = ? AND config = ? AND kind IN (?, ?) ORDER BY id DESC`, provider, typ, config, kind, reset)
+	var n int
+	var at string
+	err := s.db.QueryRowContext(ctx, `
+		WITH streak AS (
+		  SELECT id, at FROM events
+		  WHERE provider = ?1 AND type = ?2 AND config = ?3 AND kind = ?4
+		    AND id > coalesce((SELECT max(id) FROM events WHERE provider = ?1 AND type = ?2 AND config = ?3 AND kind = ?5), 0)
+		)
+		SELECT count(*), coalesce((SELECT at FROM streak ORDER BY id DESC LIMIT 1), '') FROM streak`,
+		provider, typ, config, kind, reset).Scan(&n, &at)
 	if err != nil {
-		return 0, time.Time{}, err
-	}
-	n := 0
-	for _, e := range events {
-		if e.Kind == reset {
-			break
-		}
-		n++
+		return 0, time.Time{}, fmt.Errorf("reading the %s streak: %w", kind, err)
 	}
 	if n == 0 {
 		return 0, time.Time{}, nil
 	}
-	return n, events[0].At, nil
+	last, err := parseTime(at)
+	if err != nil {
+		return 0, time.Time{}, fmt.Errorf("reading the %s streak: %w", kind, err)
+	}
+	return n, last, nil
 }
 
 // maxLogBytes keeps a chatty provisioning script from filling the database.

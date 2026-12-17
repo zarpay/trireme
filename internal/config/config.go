@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -29,10 +30,8 @@ const (
 )
 
 type Config struct {
-	Providers Providers
 	Machines  Machines
-	// Files are the files that set values, outermost first.
-	Files []string
+	providers map[string]*providerConfig
 }
 
 type Machines struct {
@@ -42,41 +41,65 @@ type Machines struct {
 	RetireIdleAfter time.Duration
 }
 
-type Providers struct {
-	Boat *Boat
-}
-
-type Boat struct {
-	Org         string
-	Environment string
-	// Image is the snapshot machines launch from. Empty means Boat's base image.
-	Image string
-	// Provision is a script that runs on each machine before it enlists.
-	Provision string
+type providerConfig struct {
+	machine Machine
+	account Account
 }
 
 // Machine is what a provider needs to launch and prepare one machine for
 // some work. Machines with the same Key serve the same work.
 type Machine struct {
-	Provider  string
-	Image     string
+	Provider string
+	// Image is the snapshot machines launch from. Empty means the
+	// provider's base image.
+	Image string
+	// Provision is a script that runs on each machine before it enlists.
 	Provision string
+}
+
+// Account is the rest of a [providers.<name>] table: the provider's own
+// settings, such as the account it bills. The provider's package decodes it.
+type Account struct {
+	provider string
+	values   map[string]any
+}
+
+// Decode fills into, a struct with toml tags, and refuses settings it
+// lacks a field for.
+func (a Account) Decode(into any) error {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(a.values); err != nil {
+		return fmt.Errorf("providers.%s: %w", a.provider, err)
+	}
+	meta, err := toml.Decode(buf.String(), into)
+	if err != nil {
+		return fmt.Errorf("providers.%s: %w", a.provider, err)
+	}
+	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, 0, len(undecoded))
+		for _, k := range undecoded {
+			keys = append(keys, "providers."+a.provider+"."+k.String())
+		}
+		return fmt.Errorf("unknown settings %s", strings.Join(keys, ", "))
+	}
+	return nil
 }
 
 // Machine gives the machine config of a provider, if this config has it.
 func (c Config) Machine(provider string) (Machine, bool) {
-	if provider == "boat" && c.Providers.Boat != nil {
-		return Machine{Provider: provider, Image: c.Providers.Boat.Image, Provision: c.Providers.Boat.Provision}, true
+	p, ok := c.providers[provider]
+	if !ok {
+		return Machine{}, false
 	}
-	return Machine{}, false
+	return p.machine, true
 }
 
-// Source names the deepest file that set a value.
-func (c Config) Source() string {
-	if len(c.Files) == 0 {
-		return ""
+func (c Config) Accounts() map[string]Account {
+	accounts := make(map[string]Account, len(c.providers))
+	for name, p := range c.providers {
+		accounts[name] = p.account
 	}
-	return c.Files[len(c.Files)-1]
+	return accounts
 }
 
 func (m Machine) Key() string {
@@ -122,7 +145,10 @@ func Default() Layers {
 // Resolve merges the layers for work submitted from workDir. Without a
 // readable workDir, only the system, user and environment layers count.
 func (l Layers) Resolve(workDir string) (Config, error) {
-	c := Config{Machines: Machines{Max: DefaultMaxMachines, Name: DefaultName, RetireIdleAfter: DefaultRetireIdleAfter}, Files: []string{}}
+	c := Config{
+		Machines:  Machines{Max: DefaultMaxMachines, Name: DefaultName, RetireIdleAfter: DefaultRetireIdleAfter},
+		providers: map[string]*providerConfig{},
+	}
 	env := environment(l.Env)
 	for _, path := range []string{l.System, l.User} {
 		if err := c.mergeFile(path, false, env); err != nil {
@@ -139,8 +165,8 @@ func (l Layers) Resolve(workDir string) (Config, error) {
 		return Config{}, err
 	}
 	c.merge(envLayer)
-	if c.Providers.Boat == nil {
-		return Config{}, fmt.Errorf("no providers: add a [providers.boat] section to %s", l.User)
+	if len(c.providers) == 0 {
+		return Config{}, fmt.Errorf("no providers: add a [providers.<name>] section to %s", l.User)
 	}
 	if c.Machines.Min > c.Machines.Max {
 		return Config{}, fmt.Errorf("machines.min is %d, it must be at most machines.max = %d", c.Machines.Min, c.Machines.Max)
@@ -149,30 +175,60 @@ func (l Layers) Resolve(workDir string) (Config, error) {
 }
 
 type layer struct {
-	Providers struct {
-		Boat *boatLayer `toml:"boat"`
-	} `toml:"providers"`
-	Machines struct {
-		Max             *int           `toml:"max"`
-		Min             *int           `toml:"min"`
-		Name            *string        `toml:"name"`
-		RetireIdleAfter *time.Duration `toml:"retire_idle_after"`
-	} `toml:"machines"`
+	Providers map[string]*providerLayer
+	Machines  machinesLayer
 }
 
-type boatLayer struct {
-	Org         *string `toml:"org"`
-	Environment *string `toml:"environment"`
-	Image       *string `toml:"image"`
-	Provision   *string `toml:"provision"`
+type machinesLayer struct {
+	Max             *int           `toml:"max"`
+	Min             *int           `toml:"min"`
+	Name            *string        `toml:"name"`
+	RetireIdleAfter *time.Duration `toml:"retire_idle_after"`
+}
+
+type providerLayer struct {
+	Image     *string
+	Provision *string
+	Account   map[string]any
+}
+
+func (l *layer) provider(name string) *providerLayer {
+	p, ok := l.Providers[name]
+	if !ok {
+		p = &providerLayer{Account: map[string]any{}}
+		l.Providers[name] = p
+	}
+	return p
+}
+
+// set puts one setting of [providers.<name>] where it belongs: image and
+// provision are machine config, the rest is the provider's account.
+func (p *providerLayer) set(name, key string, value any) error {
+	if key != "image" && key != "provision" {
+		p.Account[key] = value
+		return nil
+	}
+	s, ok := value.(string)
+	if !ok {
+		return fmt.Errorf("providers.%s.%s is %v, it must be text", name, key, value)
+	}
+	if key == "image" {
+		p.Image = &s
+	} else {
+		p.Provision = &s
+	}
+	return nil
 }
 
 func (c *Config) mergeFile(path string, project bool, env map[string]string) error {
 	if path == "" {
 		return nil
 	}
-	var l layer
-	meta, err := toml.DecodeFile(path, &l)
+	var file struct {
+		Providers map[string]map[string]any `toml:"providers"`
+		Machines  machinesLayer             `toml:"machines"`
+	}
+	meta, err := toml.DecodeFile(path, &file)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -186,20 +242,45 @@ func (c *Config) mergeFile(path string, project bool, env map[string]string) err
 		}
 		return fmt.Errorf("reading %s: unknown settings %s", path, strings.Join(keys, ", "))
 	}
+	l := layer{Providers: map[string]*providerLayer{}, Machines: file.Machines}
+	for _, name := range slices.Sorted(maps.Keys(file.Providers)) {
+		p := l.provider(name)
+		for key, value := range file.Providers[name] {
+			if err := p.set(name, key, value); err != nil {
+				return fmt.Errorf("reading %s: %w", path, err)
+			}
+		}
+	}
 	if err := l.validate(path); err != nil {
 		return err
 	}
-	if project && l.Providers.Boat != nil && (l.Providers.Boat.Org != nil || l.Providers.Boat.Environment != nil) {
-		return fmt.Errorf("reading %s: set providers.boat.org and environment in the user config or TRIREME_* variables, not in a project", path)
-	}
-	if project && (l.Machines.Min != nil || l.Machines.RetireIdleAfter != nil) {
-		return fmt.Errorf("reading %s: machines.min and retire_idle_after are for the whole pool: set them in the user config or TRIREME_* variables, not in a project", path)
+	if project {
+		if err := l.projectOnly(path); err != nil {
+			return err
+		}
 	}
 	if err := l.expand(filepath.Dir(path), env); err != nil {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
 	c.merge(l)
-	c.Files = append(c.Files, path)
+	return nil
+}
+
+// projectOnly refuses what a project must not set: a project changes the
+// machines for its own work, not the accounts or the whole pool.
+func (l layer) projectOnly(path string) error {
+	for _, name := range slices.Sorted(maps.Keys(l.Providers)) {
+		if account := l.Providers[name].Account; len(account) > 0 {
+			keys := []string{}
+			for _, k := range slices.Sorted(maps.Keys(account)) {
+				keys = append(keys, "providers."+name+"."+k)
+			}
+			return fmt.Errorf("reading %s: a project sets only image and provision of a provider: set %s in the user config or TRIREME_* variables", path, strings.Join(keys, ", "))
+		}
+	}
+	if l.Machines.Min != nil || l.Machines.RetireIdleAfter != nil {
+		return fmt.Errorf("reading %s: machines.min and retire_idle_after are for the whole pool: set them in the user config or TRIREME_* variables, not in a project", path)
+	}
 	return nil
 }
 
@@ -208,17 +289,19 @@ func (c *Config) merge(l layer) {
 	set(&c.Machines.Min, l.Machines.Min)
 	set(&c.Machines.Name, l.Machines.Name)
 	set(&c.Machines.RetireIdleAfter, l.Machines.RetireIdleAfter)
-	b := l.Providers.Boat
-	if b == nil {
-		return
+	for name, p := range l.Providers {
+		dst, ok := c.providers[name]
+		if !ok {
+			dst = &providerConfig{
+				machine: Machine{Provider: name},
+				account: Account{provider: name, values: map[string]any{}},
+			}
+			c.providers[name] = dst
+		}
+		set(&dst.machine.Image, p.Image)
+		set(&dst.machine.Provision, p.Provision)
+		maps.Copy(dst.account.values, p.Account)
 	}
-	if c.Providers.Boat == nil {
-		c.Providers.Boat = &Boat{}
-	}
-	set(&c.Providers.Boat.Org, b.Org)
-	set(&c.Providers.Boat.Environment, b.Environment)
-	set(&c.Providers.Boat.Image, b.Image)
-	set(&c.Providers.Boat.Provision, b.Provision)
 }
 
 func set[T any](dst *T, src *T) {
@@ -265,23 +348,25 @@ func (l *layer) expand(root string, env map[string]string) error {
 			return err
 		}
 	}
-	b := l.Providers.Boat
-	if b == nil {
-		return nil
-	}
 	machine := []string{"machine.name", "machine.provider", "machine.type"}
-	for _, v := range []struct {
-		key   string
-		value *string
-		keep  []string
-	}{
-		{"providers.boat.org", b.Org, nil},
-		{"providers.boat.environment", b.Environment, nil},
-		{"providers.boat.image", b.Image, machine},
-		{"providers.boat.provision", b.Provision, machine},
-	} {
-		if err := expandValue(v.key, v.value, root, env, v.keep); err != nil {
+	for _, name := range slices.Sorted(maps.Keys(l.Providers)) {
+		p := l.Providers[name]
+		prefix := "providers." + name + "."
+		if err := expandValue(prefix+"image", p.Image, root, env, machine); err != nil {
 			return err
+		}
+		if err := expandValue(prefix+"provision", p.Provision, root, env, machine); err != nil {
+			return err
+		}
+		for _, key := range slices.Sorted(maps.Keys(p.Account)) {
+			s, ok := p.Account[key].(string)
+			if !ok {
+				continue
+			}
+			if err := expandValue(prefix+key, &s, root, env, nil); err != nil {
+				return err
+			}
+			p.Account[key] = s
 		}
 	}
 	return nil
@@ -322,7 +407,7 @@ func known(keep []string) string {
 	return strings.Join(all, ", ")
 }
 
-// envKeys maps each TRIREME_* variable to the setting it overrides.
+// envKeys maps each TRIREME_MACHINES_* variable to the setting it overrides.
 var envKeys = map[string]func(*layer, string) error{
 	"TRIREME_MACHINES_MAX": func(l *layer, v string) error {
 		n, err := strconv.Atoi(v)
@@ -348,29 +433,30 @@ var envKeys = map[string]func(*layer, string) error{
 		l.Machines.RetireIdleAfter = &d
 		return nil
 	},
-	"TRIREME_MACHINES_NAME":              func(l *layer, v string) error { l.Machines.Name = &v; return nil },
-	"TRIREME_PROVIDERS_BOAT_ORG":         func(l *layer, v string) error { l.boat().Org = &v; return nil },
-	"TRIREME_PROVIDERS_BOAT_ENVIRONMENT": func(l *layer, v string) error { l.boat().Environment = &v; return nil },
-	"TRIREME_PROVIDERS_BOAT_IMAGE":       func(l *layer, v string) error { l.boat().Image = &v; return nil },
-	"TRIREME_PROVIDERS_BOAT_PROVISION":   func(l *layer, v string) error { l.boat().Provision = &v; return nil },
+	"TRIREME_MACHINES_NAME": func(l *layer, v string) error { l.Machines.Name = &v; return nil },
 }
 
-func (l *layer) boat() *boatLayer {
-	if l.Providers.Boat == nil {
-		l.Providers.Boat = &boatLayer{}
-	}
-	return l.Providers.Boat
-}
+// providerEnvPrefix starts TRIREME_PROVIDERS_<NAME>_<KEY>, which sets
+// providers.<name>.<key>. The first _ after the prefix ends the name.
+const providerEnvPrefix = "TRIREME_PROVIDERS_"
 
 func fromEnv(env map[string]string) (layer, error) {
-	var l layer
-	for _, name := range slices.Sorted(maps.Keys(envKeys)) {
-		v, ok := env[name]
-		if !ok {
+	l := layer{Providers: map[string]*providerLayer{}}
+	for _, name := range slices.Sorted(maps.Keys(env)) {
+		v := env[name]
+		if apply, ok := envKeys[name]; ok {
+			if err := apply(&l, v); err != nil {
+				return layer{}, err
+			}
 			continue
 		}
-		if err := envKeys[name](&l, v); err != nil {
-			return layer{}, err
+		provider, key, ok := strings.Cut(strings.TrimPrefix(name, providerEnvPrefix), "_")
+		if !strings.HasPrefix(name, providerEnvPrefix) || !ok || provider == "" || key == "" {
+			continue
+		}
+		provider, key = strings.ToLower(provider), strings.ToLower(key)
+		if err := l.provider(provider).set(provider, key, v); err != nil {
+			return layer{}, fmt.Errorf("reading %s: %w", name, err)
 		}
 	}
 	if err := l.validate("TRIREME_* variables"); err != nil {

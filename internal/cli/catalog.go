@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/user"
 	"slices"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -38,26 +39,25 @@ func catalogCmd(d deps) *cobra.Command {
 
 func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
 	path := config.CachePath("catalog.json")
-	c, err := refresh(ctx, d, path)
-	if err != nil {
+	failed := func(err error) error {
 		return fmt.Errorf("catalog refresh failed: %w (%s)", err, lastGood(path))
+	}
+	providers, err := configuredProviders(d, owner{}, io.Discard)
+	if err != nil {
+		return failed(err)
+	}
+	c, err := catalog.Refresh(ctx, path, providers, d.now())
+	if err != nil {
+		return failed(err)
 	}
 	fmt.Fprintf(out, "Wrote %s\n\n", path)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	for _, name := range slices.Sorted(maps.Keys(c.Providers)) {
 		for _, t := range c.Providers[name] {
-			fmt.Fprintf(w, "%s\t%s\t%d vCPU\t%d GB\t$%.3f/h\t%s\n", name, t.Name, t.VCPU, t.MemoryGB, t.HourlyUSD, availability(t))
+			fmt.Fprintf(w, "%s\t%s\t%d vCPU\t%.1f GB\t$%.3f/h\t%s\n", name, t.Name, t.VCPU, float64(t.MemoryMB)/1024, t.HourlyUSD, availability(t))
 		}
 	}
 	return w.Flush()
-}
-
-func refresh(ctx context.Context, d deps, path string) (catalog.Catalog, error) {
-	providers, err := configuredProviders(d, owner{}, io.Discard)
-	if err != nil {
-		return catalog.Catalog{}, err
-	}
-	return catalog.Refresh(ctx, path, providers, d.now())
 }
 
 // owner is who this Trireme runs as. Its machines carry these labels.
@@ -78,29 +78,30 @@ func currentOwner() (owner, error) {
 	return owner{user: u.Username, host: host}, nil
 }
 
+// providerKinds opens each provider Trireme knows, by its name in
+// [providers.<name>].
+var providerKinds = map[string]func(config.Account, provider.Setup) (provider.Provider, error){
+	"boat": boat.Open,
+}
+
 func configuredProviders(d deps, o owner, log io.Writer) ([]provider.Provider, error) {
 	cfg, err := config.Default().Resolve("")
 	if err != nil {
 		return nil, err
 	}
-	providers := []provider.Provider{}
-	if b := cfg.Providers.Boat; b != nil {
-		token, err := boat.Token(config.Home())
-		if err != nil {
-			return nil, fmt.Errorf("boat: %w", err)
+	setup := provider.Setup{Client: d.client, User: o.user, Host: o.host, Log: log}
+	accounts := cfg.Accounts()
+	providers := make([]provider.Provider, 0, len(accounts))
+	for _, name := range slices.Sorted(maps.Keys(accounts)) {
+		open, ok := providerKinds[name]
+		if !ok {
+			return nil, fmt.Errorf("providers.%s: Trireme knows no provider %s; it knows %s", name, name, strings.Join(slices.Sorted(maps.Keys(providerKinds)), ", "))
 		}
-		providers = append(providers, boat.New(boat.Options{
-			Org:         b.Org,
-			Environment: b.Environment,
-			Token:       token,
-			Client:      d.client,
-			User:        o.user,
-			Host:        o.host,
-			Log:         log,
-		}))
-	}
-	if len(providers) == 0 {
-		return nil, fmt.Errorf("no providers in %s: add a [providers.boat] section", config.UserPath())
+		p, err := open(accounts[name], setup)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		providers = append(providers, p)
 	}
 	return providers, nil
 }

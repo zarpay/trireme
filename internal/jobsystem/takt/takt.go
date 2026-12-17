@@ -162,16 +162,24 @@ var (
 	tokens      = regexp.MustCompile(`tkj_[A-Za-z0-9_-]+`)
 )
 
-// ValidName applies Takt's rule for machine names.
-func ValidName(name string) error {
+// CheckName applies Takt's rule for machine names.
+func (a *Adapter) CheckName(name string) error {
 	if name == "local" || !namePattern.MatchString(name) {
 		return fmt.Errorf("%q is not a Takt machine name: use lowercase letters, digits and -, start with a letter or digit, at most 63 characters, and not local", name)
 	}
 	return nil
 }
 
-func (a *Adapter) CheckName(name string) error {
-	return ValidName(name)
+// Measured on Boat's small, default and large types (2026-12-16): the system
+// with a Takt worker holds up to 1.3 GB on a fresh machine.
+const workerMemoryMB = 1280
+
+// Admits applies Takt's rule for starting a job: the free memory must cover
+// the job plus a headroom Takt keeps for the system, 5% of the machine's
+// memory, at least 512 MB and at most 2 GB.
+func (a *Adapter) Admits(r jobsystem.Requirements, memoryMB, vcpu int) bool {
+	headroom := min(max(memoryMB/20, 512), 2048)
+	return r.Cores <= vcpu && r.MemoryMB <= memoryMB-workerMemoryMB-headroom
 }
 
 func (a *Adapter) CoordinatorPort() int {
@@ -199,7 +207,7 @@ func (a *Adapter) Workers(ctx context.Context) ([]jobsystem.Worker, error) {
 	}
 	workers := make([]jobsystem.Worker, 0, len(s.Machines))
 	for _, m := range s.Machines {
-		w := jobsystem.Worker{Name: m.Name, State: m.State, Online: m.Online, RunningJobs: m.RunningJobs, LastJobEnded: ended[m.Name]}
+		w := jobsystem.Worker{Name: m.Name, Online: m.Online, RunningJobs: m.RunningJobs, LastJobEnded: ended[m.Name]}
 		if !m.Online {
 			w.OfflineSince = m.OfflineSince
 		}
@@ -211,7 +219,7 @@ func (a *Adapter) Workers(ctx context.Context) ([]jobsystem.Worker, error) {
 // Enlist runs Takt's join line on the machine. The line dials the
 // coordinator at 127.0.0.1, which the provider's forward carries to this host.
 func (a *Adapter) Enlist(ctx context.Context, name string, on jobsystem.Shell) error {
-	if err := ValidName(name); err != nil {
+	if err := a.CheckName(name); err != nil {
 		return err
 	}
 	out, err := a.run(ctx, "join-command", "--host", "127.0.0.1")
@@ -234,15 +242,15 @@ func (a *Adapter) Enlist(ctx context.Context, name string, on jobsystem.Shell) e
 
 	deadline := time.Now().Add(enlistTimeout)
 	for {
-		workers, err := a.Workers(ctx)
+		s, err := a.status(ctx)
 		if err != nil {
 			return err
 		}
 		state := "not joined"
-		for _, w := range workers {
-			if w.Name == name {
-				state = w.State
-				if w.Online && w.State == "ready" {
+		for _, m := range s.Machines {
+			if m.Name == name {
+				state = m.State
+				if m.Online && m.State == "ready" {
 					return nil
 				}
 			}

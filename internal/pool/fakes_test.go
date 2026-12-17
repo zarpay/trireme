@@ -44,7 +44,14 @@ func (f *fakeJobs) Workers(context.Context) ([]jobsystem.Worker, error) {
 	return slices.Clone(f.workers), nil
 }
 
-func (f *fakeJobs) CheckName(name string) error { return takt.ValidName(name) }
+// The fake applies Takt's rules for names and room.
+var taktRules = &takt.Adapter{}
+
+func (f *fakeJobs) CheckName(name string) error { return taktRules.CheckName(name) }
+
+func (f *fakeJobs) Admits(r jobsystem.Requirements, memoryMB, vcpu int) bool {
+	return taktRules.Admits(r, memoryMB, vcpu)
+}
 
 func (f *fakeJobs) CoordinatorPort() int { return 7743 }
 
@@ -56,12 +63,12 @@ func (f *fakeJobs) Enlist(ctx context.Context, name string, on jobsystem.Shell) 
 	defer f.mu.Unlock()
 	f.enlisted = append(f.enlisted, name)
 	if f.joinThenFail {
-		f.workers = append(f.workers, jobsystem.Worker{Name: name, State: "getting ready"})
+		f.workers = append(f.workers, jobsystem.Worker{Name: name})
 	}
 	if f.enlistErr != nil {
 		return f.enlistErr
 	}
-	f.workers = append(f.workers, jobsystem.Worker{Name: name, State: "ready", Online: true})
+	f.workers = append(f.workers, jobsystem.Worker{Name: name, Online: true})
 	return nil
 }
 
@@ -165,7 +172,7 @@ func (f *fakeProvider) Launch(ctx context.Context, spec provider.Spec) (provider
 		return provider.Machine{}, f.launchErr
 	}
 	f.ids++
-	m := provider.Machine{ID: fmt.Sprintf("bx_%d", f.ids), Name: spec.Name, Type: spec.Type, State: "ready", Labels: maps.Clone(spec.Labels)}
+	m := provider.Machine{ID: fmt.Sprintf("bx_%d", f.ids), Name: spec.Name, Type: spec.Type, Labels: maps.Clone(spec.Labels)}
 	f.machines[m.ID] = m
 	return m, f.launchErr
 }

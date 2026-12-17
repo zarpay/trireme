@@ -213,14 +213,39 @@ func TestEnlist_HidesTheTokenWhenTheJoinFails(t *testing.T) {
 	}
 }
 
-func TestValidName(t *testing.T) {
+func TestCheckName(t *testing.T) {
+	a := &takt.Adapter{}
 	for name, ok := range map[string]bool{
 		"trireme-hans-r1": true, "a": true, "local": false, "Trireme": false, "-a": false,
 		"a_b": false, strings.Repeat("a", 63): true, strings.Repeat("a", 64): false,
 	} {
-		if err := takt.ValidName(name); (err == nil) != ok {
-			t.Errorf("ValidName(%q) = %v, want ok %v", name, err, ok)
+		if err := a.CheckName(name); (err == nil) != ok {
+			t.Errorf("CheckName(%q) = %v, want ok %v", name, err, ok)
 		}
+	}
+}
+
+func TestAdmits_KeepsRoomForTheWorkerAndTaktsHeadroom(t *testing.T) {
+	tests := []struct {
+		name     string
+		r        jobsystem.Requirements
+		memoryMB int
+		vcpu     int
+		want     bool
+	}{
+		{"the most a 3.8 GB machine takes", jobsystem.Requirements{Cores: 2, MemoryMB: 2099}, 3891, 2, true},
+		{"1 MB more than that", jobsystem.Requirements{Cores: 2, MemoryMB: 2100}, 3891, 2, false},
+		{"a 15.2 GB machine keeps 5% headroom", jobsystem.Requirements{Cores: 1, MemoryMB: 13506}, 15564, 8, true},
+		{"a 60.8 GB machine keeps at most 2 GB", jobsystem.Requirements{Cores: 1, MemoryMB: 58931}, 62259, 32, true},
+		{"more cores than the machine has", jobsystem.Requirements{Cores: 4, MemoryMB: 512}, 7782, 2, false},
+	}
+	a := &takt.Adapter{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := a.Admits(tt.r, tt.memoryMB, tt.vcpu); got != tt.want {
+				t.Errorf("Admits(%+v, %d, %d) = %v, want %v", tt.r, tt.memoryMB, tt.vcpu, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -252,7 +277,7 @@ func TestWorkers_ReadsAMachineTriremeEnlisted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := jobsystem.Worker{Name: "trireme-user-mmdzec", State: "ready", Online: true, RunningJobs: 1}
+	want := jobsystem.Worker{Name: "trireme-user-mmdzec", Online: true, RunningJobs: 1}
 	if len(busy) != 2 || !reflect.DeepEqual(busy[1], want) {
 		t.Fatalf("workers = %+v, want %+v second", busy, want)
 	}

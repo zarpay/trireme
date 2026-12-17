@@ -37,6 +37,7 @@ const (
 // waiting work item that fits it.
 type incoming struct {
 	machines []comingMachine
+	fits     func(provider.MachineType, jobsystem.Requirements) bool
 }
 
 type comingMachine struct {
@@ -51,7 +52,7 @@ func (e *Engine) coming(ctx context.Context, now time.Time, cat catalog.Catalog)
 	if err != nil {
 		return nil, err
 	}
-	in := &incoming{}
+	in := &incoming{fits: e.fits}
 	for _, r := range records {
 		switch {
 		case r.State == state.MachineLaunching, r.State == state.MachineProvisioning, r.State == state.MachineEnlisting:
@@ -77,7 +78,7 @@ func (e *Engine) coming(ctx context.Context, now time.Time, cat catalog.Catalog)
 func (in *incoming) claim(r jobsystem.Requirements, key string) (state.Machine, bool) {
 	for i := range in.machines {
 		m := &in.machines[i]
-		if m.claimed || m.Config != key || (m.known && !fits(m.size, r)) {
+		if m.claimed || m.Config != key || (m.known && !in.fits(m.size, r)) {
 			continue
 		}
 		m.claimed = true
@@ -189,17 +190,16 @@ func (l *launcher) taken(ctx context.Context, p provider.Provider, name string) 
 	return "", nil
 }
 
-func (l *launcher) start(ctx context.Context, ev state.Event, machine config.Machine, source string) error {
+func (l *launcher) start(ctx context.Context, ev state.Event, machine config.Machine) error {
 	e := l.engine
 	rec := state.Machine{
-		Name:         ev.Machine,
-		Provider:     ev.Provider,
-		Type:         ev.Type,
-		ConfigSource: source,
-		Config:       ev.Config,
-		State:        state.MachineLaunching,
-		CreatedAt:    l.now,
-		UpdatedAt:    l.now,
+		Name:      ev.Machine,
+		Provider:  ev.Provider,
+		Type:      ev.Type,
+		Config:    ev.Config,
+		State:     state.MachineLaunching,
+		CreatedAt: l.now,
+		UpdatedAt: l.now,
 	}
 	if err := e.opts.Store.AddMachine(ctx, rec); err != nil {
 		return err

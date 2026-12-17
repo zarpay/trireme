@@ -20,10 +20,10 @@ import (
 )
 
 var boatTypes = []provider.MachineType{
-	{Name: "large", VCPU: 8, MemoryGB: 16, HourlyUSD: 0.072, Traits: []string{"linux", "amd64"}, Available: true},
-	{Name: "small", VCPU: 2, MemoryGB: 4, HourlyUSD: 0.018, Traits: []string{"linux", "amd64"}, Available: true},
-	{Name: "default", VCPU: 4, MemoryGB: 8, HourlyUSD: 0.036, Traits: []string{"linux", "amd64"}, Available: true},
-	{Name: "xlarge", VCPU: 16, MemoryGB: 32, HourlyUSD: 0.2, Traits: []string{"linux", "amd64"}, Available: false},
+	{Name: "large", VCPU: 8, MemoryMB: 15564, HourlyUSD: 0.072, Traits: []string{"linux", "amd64"}, Available: true},
+	{Name: "small", VCPU: 2, MemoryMB: 3891, HourlyUSD: 0.018, Traits: []string{"linux", "amd64"}, Available: true},
+	{Name: "default", VCPU: 4, MemoryMB: 7782, HourlyUSD: 0.036, Traits: []string{"linux", "amd64"}, Available: true},
+	{Name: "xlarge", VCPU: 16, MemoryMB: 31129, HourlyUSD: 0.2, Traits: []string{"linux", "amd64"}, Available: false},
 }
 
 type world struct {

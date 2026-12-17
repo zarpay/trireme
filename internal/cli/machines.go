@@ -2,17 +2,13 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"os"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/state"
 )
 
@@ -28,14 +24,13 @@ func machinesCmd(d deps) *cobra.Command {
 }
 
 func machines(ctx context.Context, now time.Time, out io.Writer) error {
-	path := config.StatePath("trireme.db")
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-		fmt.Fprintln(out, "Trireme has not run yet. Start it with: trireme serve")
-		return nil
-	}
-	store, err := state.Open(path)
+	store, ok, err := openState()
 	if err != nil {
 		return err
+	}
+	if !ok {
+		fmt.Fprintln(out, "Trireme has not run yet. Start it with: trireme serve")
+		return nil
 	}
 	defer store.Close()
 	list, err := store.Machines(ctx)
