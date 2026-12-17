@@ -143,7 +143,7 @@ Try Trireme first without launching anything:
 trireme serve --dry-run
 ```
 
-This reads Takt's waiting work every 5 seconds. Work that Takt says waits only for room, or that has waited 10 seconds, needs a new machine. For that work, Trireme picks the cheapest machine type that fits it and records what it would launch. It launches nothing. `serve` needs a tested version of Takt (0.1.6, with a 0.1.2 coordinator) and says so if yours differs.
+This reads Takt's waiting work every 5 seconds. Work that Takt says waits only for room, or that has waited 10 seconds, needs a new machine. For that work, Trireme picks the cheapest machine type that fits it and records what it would launch. It launches nothing. `serve` needs a tested version of Takt (0.1.6 or 0.2.0, with a 0.1.2 or 0.2.0 coordinator) and says so if yours differs.
 
 ```sh
 trireme serve

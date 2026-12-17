@@ -17,8 +17,8 @@ import (
 )
 
 var (
-	TestedVersions            = []string{"0.1.6"}
-	TestedCoordinatorVersions = []string{"0.1.2"}
+	TestedVersions            = []string{"0.1.6", "0.2.0"}
+	TestedCoordinatorVersions = []string{"0.1.2", "0.2.0"}
 )
 
 type Runner func(ctx context.Context, args ...string) ([]byte, error)

@@ -23,7 +23,7 @@ func fakeTakt(version string) func(context.Context, ...string) ([]byte, error) {
 	return func(_ context.Context, args ...string) ([]byte, error) {
 		switch strings.Join(args, " ") {
 		case "version --json":
-			return []byte(`{"version": "` + version + `", "coordinator": {"version": "0.1.2"}}`), nil
+			return []byte(`{"version": "` + version + `", "coordinator": {"version": "0.2.0"}}`), nil
 		case "status --json":
 			return []byte(taktStatus), nil
 		}
@@ -75,17 +75,17 @@ func setupServe(t *testing.T) *env {
 
 func TestMachines_ListsThePool(t *testing.T) {
 	e := setupServe(t)
-	out, err := e.runWith(t, context.Background(), "0.1.6", "machines")
+	out, err := e.runWith(t, context.Background(), "0.2.0", "machines")
 	if err != nil || !strings.Contains(out, "has not run yet") {
 		t.Fatalf("machines before serve = %q, %v", out, err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if out, err := e.runTo(t, ctx, &stopAfterPass{cancel: cancel}, "0.1.6", "serve", "--dry-run", "--every", "1h"); err != nil {
+	if out, err := e.runTo(t, ctx, &stopAfterPass{cancel: cancel}, "0.2.0", "serve", "--dry-run", "--every", "1h"); err != nil {
 		t.Fatalf("serve: %v\n%s", err, out)
 	}
-	out, err = e.runWith(t, context.Background(), "0.1.6", "machines")
+	out, err = e.runWith(t, context.Background(), "0.2.0", "machines")
 	if err != nil || !strings.Contains(out, "The pool has no machines.") {
 		t.Errorf("machines after a dry run = %q, %v", out, err)
 	}
@@ -94,14 +94,14 @@ func TestMachines_ListsThePool(t *testing.T) {
 func TestServe_RefusesAnUntestedTakt(t *testing.T) {
 	e := setupServe(t)
 	_, err := e.runWith(t, context.Background(), "9.9.9", "serve", "--dry-run")
-	if err == nil || !strings.Contains(err.Error(), "tested with takt 0.1.6") {
+	if err == nil || !strings.Contains(err.Error(), "tested with takt 0.1.6, 0.2.0") {
 		t.Errorf("error = %v", err)
 	}
 }
 
 func TestStatus_ShowsWhatServeDecided(t *testing.T) {
 	e := setupServe(t)
-	out, err := e.runWith(t, context.Background(), "0.1.6", "status")
+	out, err := e.runWith(t, context.Background(), "0.2.0", "status")
 	if err != nil || !strings.Contains(out, "has not run yet") {
 		t.Fatalf("status before serve = %q, %v", out, err)
 	}
@@ -109,7 +109,7 @@ func TestStatus_ShowsWhatServeDecided(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	served := &stopAfterPass{cancel: cancel}
-	out, err = e.runTo(t, ctx, served, "0.1.6", "serve", "--dry-run", "--every", "1h")
+	out, err = e.runTo(t, ctx, served, "0.2.0", "serve", "--dry-run", "--every", "1h")
 	if err != nil {
 		t.Fatalf("serve: %v\n%s", err, out)
 	}
@@ -117,11 +117,11 @@ func TestStatus_ShowsWhatServeDecided(t *testing.T) {
 		t.Errorf("serve printed %q", out)
 	}
 
-	out, err = e.runWith(t, context.Background(), "0.1.6", "status")
+	out, err = e.runWith(t, context.Background(), "0.2.0", "status")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"job-1", "would launch boat default", "job system: waits for rocinante: 0 of 12 cores free", "started: dry run against takt 0.1.6"} {
+	for _, want := range []string{"job-1", "would launch boat default", "job system: waits for rocinante: 0 of 12 cores free", "started: dry run against takt 0.2.0"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status lacks %q:\n%s", want, out)
 		}
@@ -130,7 +130,7 @@ func TestStatus_ShowsWhatServeDecided(t *testing.T) {
 
 func TestLogs_PrintsAMachinesProvisioningOutput(t *testing.T) {
 	e := setupServe(t)
-	if _, err := e.runWith(t, context.Background(), "0.1.6", "logs", "trireme-you-x3k"); err == nil || !strings.Contains(err.Error(), "has not run yet") {
+	if _, err := e.runWith(t, context.Background(), "0.2.0", "logs", "trireme-you-x3k"); err == nil || !strings.Contains(err.Error(), "has not run yet") {
 		t.Fatalf("logs before serve: %v", err)
 	}
 
@@ -147,7 +147,7 @@ func TestLogs_PrintsAMachinesProvisioningOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := e.runWith(t, context.Background(), "0.1.6", "logs", "trireme-you-x3k")
+	out, err := e.runWith(t, context.Background(), "0.2.0", "logs", "trireme-you-x3k")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestLogs_PrintsAMachinesProvisioningOutput(t *testing.T) {
 			t.Errorf("logs lacks %q:\n%s", want, out)
 		}
 	}
-	if _, err := e.runWith(t, context.Background(), "0.1.6", "logs", "trireme-you-other"); err == nil || !strings.Contains(err.Error(), "has no provisioning log") {
+	if _, err := e.runWith(t, context.Background(), "0.2.0", "logs", "trireme-you-other"); err == nil || !strings.Contains(err.Error(), "has no provisioning log") {
 		t.Errorf("logs of an unknown machine: %v", err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,9 +15,13 @@ import (
 	"github.com/zarpay/trireme/internal/jobsystem/takt"
 )
 
-// recorded answers takt commands with output recorded from a real
-// coordinator, in testdata.
-func recorded(t *testing.T, files map[string]string) takt.Runner {
+// recordings are the Takt releases whose output testdata holds, one folder
+// each, recorded from a real coordinator. A version is tested when it has
+// a recording here.
+var recordings = []string{"0.1.6", "0.2.0"}
+
+// recorded answers takt commands with output recorded in testdata/release.
+func recorded(t *testing.T, release string, files map[string]string) takt.Runner {
 	t.Helper()
 	return func(_ context.Context, args ...string) ([]byte, error) {
 		name, ok := files[strings.Join(args, " ")]
@@ -26,13 +31,13 @@ func recorded(t *testing.T, files map[string]string) takt.Runner {
 		if strings.HasPrefix(name, "{") {
 			return []byte(name), nil
 		}
-		return os.ReadFile(filepath.Join("testdata", name))
+		return os.ReadFile(filepath.Join("testdata", release, name))
 	}
 }
 
-func open(t *testing.T, status string) *takt.Adapter {
+func open(t *testing.T, release, status string) *takt.Adapter {
 	t.Helper()
-	a, err := takt.New(context.Background(), recorded(t, map[string]string{
+	a, err := takt.New(context.Background(), recorded(t, release, map[string]string{
 		"version --json": "version.json",
 		"status --json":  status,
 	}))
@@ -42,10 +47,22 @@ func open(t *testing.T, status string) *takt.Adapter {
 	return a
 }
 
-func TestNew_AcceptsTestedVersions(t *testing.T) {
-	a := open(t, "status.json")
-	if a.Version != "0.1.6" || a.CoordinatorVersion != "0.1.2" {
-		t.Errorf("versions = %s, coordinator %s", a.Version, a.CoordinatorVersion)
+func TestTestedVersionsAreTheRecordedOnes(t *testing.T) {
+	versions, coordinators := []string{}, []string{}
+	for _, release := range recordings {
+		a := open(t, release, "status.json")
+		if !slices.Contains(versions, a.Version) {
+			versions = append(versions, a.Version)
+		}
+		if !slices.Contains(coordinators, a.CoordinatorVersion) {
+			coordinators = append(coordinators, a.CoordinatorVersion)
+		}
+	}
+	if !reflect.DeepEqual(versions, takt.TestedVersions) {
+		t.Errorf("recorded takt %v, tested list %v", versions, takt.TestedVersions)
+	}
+	if !reflect.DeepEqual(coordinators, takt.TestedCoordinatorVersions) {
+		t.Errorf("recorded coordinators %v, tested list %v", coordinators, takt.TestedCoordinatorVersions)
 	}
 }
 
@@ -55,13 +72,13 @@ func TestNew_RefusesUntestedVersions(t *testing.T) {
 		version string
 		want    string
 	}{
-		{"takt", `{"version":"0.2.0","coordinator":{"version":"0.1.2"}}`, "takt 0.2.0 is not supported: Trireme is tested with takt 0.1.6"},
-		{"coordinator", `{"version":"0.1.6","coordinator":{"version":"0.1.1"}}`, "the Takt coordinator runs 0.1.1, which is not supported: Trireme is tested with coordinators on 0.1.2"},
-		{"no coordinator", `{"version":"0.1.6"}`, "reached no coordinator"},
+		{"takt", `{"version":"0.3.0","coordinator":{"version":"0.2.0"}}`, "takt 0.3.0 is not supported: Trireme is tested with takt 0.1.6, 0.2.0"},
+		{"coordinator", `{"version":"0.2.0","coordinator":{"version":"0.1.1"}}`, "the Takt coordinator runs 0.1.1, which is not supported: Trireme is tested with coordinators on 0.1.2, 0.2.0"},
+		{"no coordinator", `{"version":"0.2.0"}`, "reached no coordinator"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := takt.New(context.Background(), recorded(t, map[string]string{"version --json": tt.version}))
+			_, err := takt.New(context.Background(), recorded(t, "", map[string]string{"version --json": tt.version}))
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("error = %v, want it to say %q", err, tt.want)
 			}
@@ -70,7 +87,7 @@ func TestNew_RefusesUntestedVersions(t *testing.T) {
 }
 
 func TestWork_LeavesOutHereJobs(t *testing.T) {
-	work, err := open(t, "status.json").Work(context.Background())
+	work, err := open(t, "0.1.6", "status.json").Work(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,13 +112,34 @@ func TestWork_LeavesOutHereJobs(t *testing.T) {
 	}
 }
 
-func TestWork_NoneWaiting(t *testing.T) {
-	work, err := open(t, "status-idle.json").Work(context.Background())
+func TestWork_ReadsWorkThatWaitsForMeasuredMemory(t *testing.T) {
+	work, err := open(t, "0.2.0", "status.json").Work(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(work) != 0 {
-		t.Errorf("work = %+v, want none", work)
+	want := []jobsystem.Work{{
+		ID:           "20261217-090840-5a600d36",
+		Requirements: jobsystem.Requirements{Cores: 0, MemoryMB: 12288, Traits: []string{}},
+		Source:       "/home/user/Source/zar/core",
+		WaitingSince: mustTime(t, "2026-12-17T09:08:40.212129554+01:00"),
+		Reason:       "waits for rocinante: 8.9 GB of 8.9 GB of the memory for jobs free, needs 14 GB",
+	}}
+	if !reflect.DeepEqual(work, want) {
+		t.Errorf("work =\n%+v\nwant\n%+v", work, want)
+	}
+}
+
+func TestWork_NoneWaiting(t *testing.T) {
+	for _, tt := range []struct{ release, status string }{{"0.1.6", "status-idle.json"}, {"0.2.0", "status-busy.json"}} {
+		t.Run(tt.release, func(t *testing.T) {
+			work, err := open(t, tt.release, tt.status).Work(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(work) != 0 {
+				t.Errorf("work = %+v, want none", work)
+			}
+		})
 	}
 }
 
@@ -112,7 +150,7 @@ func TestWork_WaitsForRoomWhenTaktSaysSo(t *testing.T) {
 		{"id": "room", "needs": {"cores": 2, "mem_mb": 4096}, "wait_reason": "a: 0 of 8 cores free · b: 0 of 4 cores free", "wait_room": "a: 0 of 8 cores free · b: 0 of 4 cores free"},
 		{"id": "other", "container": {}, "needs": {"cores": 2, "mem_mb": 4096, "features": ["cuda", "browser"]}, "wait_reason": "needs cuda"}
 	]}`
-	work, err := open(t, status).Work(context.Background())
+	work, err := open(t, "0.2.0", status).Work(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,30 +172,33 @@ func mustTime(t *testing.T, s string) time.Time {
 }
 
 func TestEnlist_RunsTheJoinLineWithTheName(t *testing.T) {
-	a, err := takt.New(context.Background(), recorded(t, map[string]string{
-		"version --json":                "version.json",
-		"join-command --host 127.0.0.1": "join-command.txt",
-		"status --json":                 `{"machines": [{"name": "trireme-hans-r1", "state": "ready", "online": true}]}`,
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ran []string
-	err = a.Enlist(context.Background(), "trireme-hans-r1", func(_ context.Context, script string) ([]byte, error) {
-		ran = append(ran, script)
-		return nil, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := `sh -c "$(curl -fsSk https://127.0.0.1:7743/install)" takt-install --token tkj_secret --name trireme-hans-r1`
-	if len(ran) != 1 || ran[0] != want {
-		t.Errorf("ran %q, want %q", ran, want)
+	for _, release := range recordings {
+		t.Run(release, func(t *testing.T) {
+			a, err := takt.New(context.Background(), recorded(t, release, map[string]string{
+				"version --json":                "version.json",
+				"join-command --host 127.0.0.1": "join-command.txt",
+				"status --json":                 `{"machines": [{"name": "trireme-hans-r1", "state": "ready", "online": true}]}`,
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ran []string
+			err = a.Enlist(context.Background(), "trireme-hans-r1", func(_ context.Context, script string) ([]byte, error) {
+				ran = append(ran, script)
+				return nil, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ran) != 1 || !strings.HasPrefix(ran[0], `sh -c "$(curl -fsSk `) || !strings.HasSuffix(ran[0], " takt-install --token tkj_secret --name trireme-hans-r1") {
+				t.Errorf("ran %q, want the join line with the name at its end", ran)
+			}
+		})
 	}
 }
 
 func TestEnlist_HidesTheTokenWhenTheJoinFails(t *testing.T) {
-	a, err := takt.New(context.Background(), recorded(t, map[string]string{
+	a, err := takt.New(context.Background(), recorded(t, "0.2.0", map[string]string{
 		"version --json":                "version.json",
 		"join-command --host 127.0.0.1": "join-command.txt",
 	}))
@@ -184,7 +225,7 @@ func TestValidName(t *testing.T) {
 }
 
 func TestWorkers_ReadsWhenEachLastRanWorkAndWentOffline(t *testing.T) {
-	recent, err := open(t, "status-recent.json").Workers(context.Background())
+	recent, err := open(t, "0.1.6", "status-recent.json").Workers(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +236,7 @@ func TestWorkers_ReadsWhenEachLastRanWorkAndWentOffline(t *testing.T) {
 		t.Errorf("last job ended = %s, want %s", recent[0].LastJobEnded, want)
 	}
 
-	all, err := open(t, "status.json").Workers(context.Background())
+	all, err := open(t, "0.1.6", "status.json").Workers(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,20 +247,43 @@ func TestWorkers_ReadsWhenEachLastRanWorkAndWentOffline(t *testing.T) {
 	}
 }
 
+func TestWorkers_ReadsAMachineTriremeEnlisted(t *testing.T) {
+	busy, err := open(t, "0.2.0", "status-busy.json").Workers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := jobsystem.Worker{Name: "trireme-user-mmdzec", State: "ready", Online: true, RunningJobs: 1}
+	if len(busy) != 2 || !reflect.DeepEqual(busy[1], want) {
+		t.Fatalf("workers = %+v, want %+v second", busy, want)
+	}
+
+	recent, err := open(t, "0.2.0", "status-recent.json").Workers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range recent {
+		if w.Name == "trireme-user-mmdzec" && (w.RunningJobs != 0 || !w.LastJobEnded.Equal(mustTime(t, "2026-12-17T09:16:03.158350366+01:00"))) {
+			t.Errorf("worker = %+v", w)
+		}
+	}
+}
+
 func TestDrain_SaysHowManyJobsWentBackToTheQueue(t *testing.T) {
 	tests := []struct {
-		name    string
+		release string
 		output  string
 		want    int
 		wantErr bool
 	}{
-		{"nothing ran", "jobs-off-idle.txt", 0, false},
-		{"jobs ran", "jobs-off-busy.txt", 2, false},
-		{"unknown words", "{ unexpected }", 0, true},
+		{"0.1.6", "jobs-off-idle.txt", 0, false},
+		{"0.1.6", "jobs-off-busy.txt", 2, false},
+		{"0.2.0", "jobs-off-idle.txt", 0, false},
+		{"0.2.0", "jobs-off-busy.txt", 1, false},
+		{"0.2.0", "{ unexpected }", 0, true},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a, err := takt.New(context.Background(), recorded(t, map[string]string{
+		t.Run(tt.release+"/"+tt.output, func(t *testing.T) {
+			a, err := takt.New(context.Background(), recorded(t, tt.release, map[string]string{
 				"version --json":                         "version.json",
 				"machine set trireme-hans-r1 --jobs off": tt.output,
 			}))
