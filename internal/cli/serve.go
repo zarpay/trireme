@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -42,24 +41,13 @@ func serveCmd(d deps) *cobra.Command {
 }
 
 func boatAccount(layers config.Layers, saved string, errOut io.Writer) (config.Boat, error) {
-	account, err := layers.Account()
+	cfg, err := layers.Resolve("")
 	if err == nil {
-		data, err := json.Marshal(config.Boat{Org: account.Org, Environment: account.Environment})
-		if err != nil {
-			return config.Boat{}, err
-		}
-		if err := os.WriteFile(saved, data, 0o600); err != nil {
-			return config.Boat{}, fmt.Errorf("saving the Boat account: %w", err)
-		}
-		return account, nil
+		return cfg.Boat, state.SaveAccount(saved, cfg.Boat)
 	}
-	data, readErr := os.ReadFile(saved)
-	if readErr != nil {
+	last, lastErr := state.LastAccount(saved)
+	if lastErr != nil {
 		return config.Boat{}, err
-	}
-	var last config.Boat
-	if err := json.Unmarshal(data, &last); err != nil {
-		return config.Boat{}, fmt.Errorf("reading %s: %w", saved, err)
 	}
 	fmt.Fprintf(errOut, "%v; using the Boat account from the last start\n", err)
 	return last, nil

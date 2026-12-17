@@ -77,63 +77,52 @@ func TestServe(t *testing.T) {
 		})
 	}
 
-	t.Run("unparsable config", func(t *testing.T) {
-		e := setup(t, "[providers.boat]\norg = \"ZAR\"\n")
-		e.signIn(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
-		if err := e.exec(ctx, io.Discard, fakeTakt, "serve", "--every", "10ms"); err != nil {
-			t.Fatal(err)
-		}
-		writeFile(t, filepath.Join(e.dirs.Config, "trireme", "config.toml"), "[providers.boat\norg = ZAR\n")
-		m := state.Machine{Name: "trireme-you-x3k", Provider: "boat", Type: "small", ProviderID: "bx_x3k", State: state.MachineReady, CreatedAt: noon, UpdatedAt: noon}
-		if err := openStore(t, e).AddMachine(context.Background(), m); err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel = context.WithTimeout(context.Background(), 500*time.Millisecond)
-		defer cancel()
-		var out bytes.Buffer
+	broken := []struct {
+		name    string
+		config  string
+		wantOut []string
+	}{
+		{name: "unparsable config", config: "[providers.boat\norg = ZAR\n", wantOut: []string{"using the Boat account from the last start"}},
+		{name: "broken config", config: "[providers.boat]\norg = \"ZAR\"\n[machines]\nmax = -1\nmaxx = 2\n", wantOut: []string{"using the Boat account from the last start", "pass failed: reading ", "unknown settings machines.maxx"}},
+	}
+	for _, tt := range broken {
+		t.Run(tt.name, func(t *testing.T) {
+			e := setup(t, "[providers.boat]\norg = \"ZAR\"\n")
+			e.signIn(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			if err := e.exec(ctx, io.Discard, fakeTakt, "serve", "--every", "10ms"); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(e.dirs.Config, "trireme", "config.toml"), tt.config)
+			m := state.Machine{Name: "trireme-you-x3k", Provider: "boat", Type: "small", ProviderID: "bx_x3k", State: state.MachineReady, CreatedAt: noon, UpdatedAt: noon}
+			if err := openStore(t, e).AddMachine(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel = context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			var out bytes.Buffer
 
-		err := e.exec(ctx, &out, fakeTakt, "serve", "--every", "10ms")
+			err := e.exec(ctx, &out, fakeTakt, "serve", "--every", "10ms")
 
-		if err != nil || !strings.Contains(out.String(), "using the Boat account from the last start") {
-			t.Errorf("serve = %v\n%s\nwant it to run on the saved account", err, &out)
-		}
-		e.boat.mu.Lock()
-		defer e.boat.mu.Unlock()
-		kept := slices.ContainsFunc(e.boat.requests, func(r *http.Request) bool {
-			return r.Method == http.MethodPatch && r.URL.Path == "/api/v1/sandboxes/bx_x3k" && r.URL.Query().Get("org") == "ZAR"
+			if err != nil {
+				t.Errorf("serve = %v, want it to run on the saved account", err)
+			}
+			for _, want := range tt.wantOut {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("serve output lacks %q:\n%s", want, &out)
+				}
+			}
+			e.boat.mu.Lock()
+			defer e.boat.mu.Unlock()
+			kept := slices.ContainsFunc(e.boat.requests, func(r *http.Request) bool {
+				return r.Method == http.MethodPatch && r.URL.Path == "/api/v1/sandboxes/bx_x3k" && r.URL.Query().Get("org") == "ZAR"
+			})
+			if !kept {
+				t.Errorf("Boat got no TTL extension of bx_x3k in ZAR")
+			}
 		})
-		if !kept {
-			t.Errorf("Boat got no TTL extension of bx_x3k in ZAR")
-		}
-	})
-
-	t.Run("broken config", func(t *testing.T) {
-		e := setup(t, "[providers.boat]\norg = \"ZAR\"\n[machines]\nmax = -1\nmaxx = 2\n")
-		e.signIn(t)
-		m := state.Machine{Name: "trireme-you-x3k", Provider: "boat", Type: "small", ProviderID: "bx_x3k", State: state.MachineReady, CreatedAt: noon, UpdatedAt: noon}
-		if err := openStore(t, e).AddMachine(context.Background(), m); err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		defer cancel()
-		var out bytes.Buffer
-
-		err := e.exec(ctx, &out, fakeTakt, "serve", "--every", "10ms")
-
-		if err != nil || !strings.Contains(out.String(), "pass failed: reading ") || !strings.Contains(out.String(), "unknown settings machines.maxx") {
-			t.Errorf("serve = %v\n%s\nwant it to run and report the config", err, &out)
-		}
-		e.boat.mu.Lock()
-		defer e.boat.mu.Unlock()
-		kept := slices.ContainsFunc(e.boat.requests, func(r *http.Request) bool {
-			return r.Method == http.MethodPatch && r.URL.Path == "/api/v1/sandboxes/bx_x3k" && r.URL.Query().Get("org") == "ZAR"
-		})
-		if !kept {
-			t.Errorf("Boat got no TTL extension of bx_x3k in ZAR")
-		}
-	})
+	}
 }
 
 func TestStatus(t *testing.T) {

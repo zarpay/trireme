@@ -96,7 +96,11 @@ func (l Layers) Resolve(workDir string) (Config, error) {
 			ProvisionTimeout: 15 * time.Minute,
 		},
 	}
-	env := environ(l.Env)
+	env := map[string]string{}
+	for _, kv := range l.Env() {
+		k, v, _ := strings.Cut(kv, "=")
+		env[k] = v
+	}
 	for _, path := range []string{l.System, l.User} {
 		if err := c.mergeFile(path, false, env); err != nil {
 			return Config{}, err
@@ -129,64 +133,6 @@ func (l Layers) Resolve(workDir string) (Config, error) {
 		return Config{}, fmt.Errorf("machines.provision_timeout is %s, it must be more than 0, such as \"15m\"", m.ProvisionTimeout)
 	}
 	return c, nil
-}
-
-type accountLayer struct {
-	Org         *string `toml:"org"`
-	Environment *string `toml:"environment"`
-}
-
-func (l Layers) Account() (Boat, error) {
-	env := environ(l.Env)
-	var b Boat
-	for _, path := range []string{l.System, l.User} {
-		var f struct {
-			Providers struct {
-				Boat accountLayer `toml:"boat"`
-			} `toml:"providers"`
-		}
-		_, err := toml.DecodeFile(path, &f)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err == nil {
-			err = f.Providers.Boat.mergeInto(&b, filepath.Dir(path), env)
-		}
-		if err != nil {
-			return Boat{}, fmt.Errorf("reading %s: %w", path, err)
-		}
-	}
-	var vars accountLayer
-	if v, ok := env["TRIREME_PROVIDERS_BOAT_ORG"]; ok {
-		vars.Org = &v
-	}
-	if v, ok := env["TRIREME_PROVIDERS_BOAT_ENVIRONMENT"]; ok {
-		vars.Environment = &v
-	}
-	if err := vars.mergeInto(&b, "", env); err != nil {
-		return Boat{}, fmt.Errorf("reading TRIREME_* variables: %w", err)
-	}
-	return b, nil
-}
-
-func (a accountLayer) mergeInto(b *Boat, root string, env map[string]string) error {
-	l := layer{}
-	l.Providers.Boat = &boatLayer{Org: a.Org, Environment: a.Environment}
-	if err := l.expand(root, env); err != nil {
-		return err
-	}
-	set(&b.Org, a.Org)
-	set(&b.Environment, a.Environment)
-	return nil
-}
-
-func environ(list func() []string) map[string]string {
-	env := map[string]string{}
-	for _, kv := range list() {
-		k, v, _ := strings.Cut(kv, "=")
-		env[k] = v
-	}
-	return env
 }
 
 func (b Boat) Key() string {
