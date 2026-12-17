@@ -24,8 +24,17 @@ type fakeJobs struct {
 	// joinThenFail leaves the worker joined but not ready, as a join line
 	// that dies half way does.
 	joinThenFail bool
-	enlisted     []string
-	retired      []string
+	// joinRunning is how many jobs a worker that joinThenFail leaves
+	// runs, as when Takt gives it work while the enlist still polls.
+	joinRunning int
+	// afterWorkers runs once, after the next Workers call, as a change in
+	// Takt between two reads does.
+	afterWorkers func()
+	// onDrain runs as Drain turns jobs off, as a SIGTERM that arrives then
+	// does.
+	onDrain  func()
+	enlisted []string
+	retired  []string
 	// landing is how many jobs Takt has placed on a worker when it is
 	// drained, as when work lands between a pass and the drain.
 	landing   int
@@ -39,10 +48,19 @@ func newFakeJobs() *fakeJobs {
 
 func (f *fakeJobs) Work(context.Context) ([]jobsystem.Work, error) { return f.work, nil }
 
-func (f *fakeJobs) Workers(context.Context) ([]jobsystem.Worker, error) {
+func (f *fakeJobs) Workers(ctx context.Context) ([]jobsystem.Worker, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.workers), nil
+	workers := slices.Clone(f.workers)
+	after := f.afterWorkers
+	f.afterWorkers = nil
+	f.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	return workers, nil
 }
 
 // The fake applies Takt's rules for names and room.
@@ -64,7 +82,7 @@ func (f *fakeJobs) Enlist(ctx context.Context, name string, on jobsystem.Shell) 
 	defer f.mu.Unlock()
 	f.enlisted = append(f.enlisted, name)
 	if f.joinThenFail {
-		f.workers = append(f.workers, jobsystem.Worker{Name: name})
+		f.workers = append(f.workers, jobsystem.Worker{Name: name, Online: f.joinRunning > 0, RunningJobs: f.joinRunning})
 	}
 	if f.enlistErr != nil {
 		return f.enlistErr
@@ -73,7 +91,10 @@ func (f *fakeJobs) Enlist(ctx context.Context, name string, on jobsystem.Shell) 
 	return nil
 }
 
-func (f *fakeJobs) Retire(_ context.Context, name string) error {
+func (f *fakeJobs) Retire(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.retired = append(f.retired, name)
@@ -81,14 +102,24 @@ func (f *fakeJobs) Retire(_ context.Context, name string) error {
 	return nil
 }
 
-func (f *fakeJobs) Drain(_ context.Context, name string) (int, error) {
+func (f *fakeJobs) Drain(ctx context.Context, name string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.drained = append(f.drained, name)
-	return f.landing, nil
+	landing, onDrain := f.landing, f.onDrain
+	f.mu.Unlock()
+	if onDrain != nil {
+		onDrain()
+	}
+	return landing, nil
 }
 
-func (f *fakeJobs) Undrain(_ context.Context, name string) error {
+func (f *fakeJobs) Undrain(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.undrained = append(f.undrained, name)

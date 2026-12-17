@@ -253,17 +253,121 @@ func TestReconcile_RestartsTheForwardOfAnOfflineMachine(t *testing.T) {
 	}
 }
 
-func TestStart_RetiresAMachineLeftDraining(t *testing.T) {
+// leftBy records a machine as an earlier run left it, and its worker in
+// Takt with running jobs, if worker is true.
+func (w *world) leftBy(st string, worker bool, running int) string {
+	w.t.Helper()
+	name := "trireme-hans-left"
+	if err := w.store.AddMachine(context.Background(), state.Machine{Name: name, Provider: "boat", Type: "small", ProviderID: "bx_left", State: st, CreatedAt: w.now, UpdatedAt: w.now}); err != nil {
+		w.t.Fatal(err)
+	}
+	w.provider.add(provider.Machine{ID: "bx_left", Name: name, Labels: owned})
+	if worker {
+		w.jobs.workers = append(w.jobs.workers, jobsystem.Worker{Name: name, Online: true, RunningJobs: running})
+	}
+	return name
+}
+
+func TestStart_TakesUpAMachineLeftDrainingOrEnlisting(t *testing.T) {
+	tests := []struct {
+		name    string
+		state   string
+		worker  bool
+		running int
+		landing int
+		kept    bool
+	}{
+		{name: "draining, gone from Takt", state: state.MachineDraining},
+		{name: "draining and idle", state: state.MachineDraining, worker: true},
+		{name: "draining with a job", state: state.MachineDraining, worker: true, running: 1, kept: true},
+		{name: "draining, and a job lands as it drains again", state: state.MachineDraining, worker: true, landing: 1, kept: true},
+		{name: "enlisting, not in Takt", state: state.MachineEnlisting},
+		{name: "enlisting and idle", state: state.MachineEnlisting, worker: true},
+		{name: "enlisting with a job", state: state.MachineEnlisting, worker: true, running: 1, kept: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newLiveWorld(t, "")
+			name := w.leftBy(tt.state, tt.worker, tt.running)
+			w.jobs.landing = tt.landing
+			if err := w.engine.Start(context.Background(), "test"); err != nil {
+				t.Fatal(err)
+			}
+
+			if !tt.kept {
+				w.gone(name, "bx_left")
+				return
+			}
+			if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
+				t.Errorf("machines = %+v, want it ready", ms)
+			}
+			if len(w.provider.deleted) != 0 || len(w.jobs.retired) != 0 {
+				t.Errorf("deleted %v, retired %v; want it kept", w.provider.deleted, w.jobs.retired)
+			}
+			if !slices.Contains(w.jobs.undrained, name) {
+				t.Errorf("undrained = %v, want its jobs on", w.jobs.undrained)
+			}
+			if !slices.Equal(w.provider.connected, []string{name}) {
+				t.Errorf("connected = %v, want its forward started", w.provider.connected)
+			}
+		})
+	}
+}
+
+func TestStart_KeepsAReadyMachineWhoseForwardFails(t *testing.T) {
 	w := newLiveWorld(t, "")
-	ctx := context.Background()
-	if err := w.store.AddMachine(ctx, state.Machine{Name: "trireme-hans-d", Provider: "boat", Type: "small", ProviderID: "bx_d", State: state.MachineDraining, CreatedAt: w.now, UpdatedAt: w.now}); err != nil {
+	name := w.leftBy(state.MachineReady, true, 1)
+	w.provider.connectErr = errors.New("no network yet")
+	if err := w.engine.Start(context.Background(), "test"); err != nil {
 		t.Fatal(err)
 	}
-	w.provider.add(provider.Machine{ID: "bx_d", Name: "trireme-hans-d", Labels: owned})
-	if err := w.engine.Start(ctx, "test"); err != nil {
-		t.Fatal(err)
+
+	if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
+		t.Errorf("machines = %+v, want it ready", ms)
 	}
-	w.gone("trireme-hans-d", "bx_d")
+	if len(w.provider.deleted) != 0 || len(w.jobs.retired) != 0 {
+		t.Errorf("deleted %v, retired %v; want it kept", w.provider.deleted, w.jobs.retired)
+	}
+
+	w.provider.connectErr = nil
+	w.jobs.set(name, func(wk *jobsystem.Worker) { wk.Online, wk.OfflineSince, wk.RunningJobs = false, w.time(), 0 })
+	w.advance(2 * time.Minute)
+	w.pass()
+	if !w.recorded(pool.KindReconnect) || len(w.provider.deleted) != 0 {
+		t.Errorf("events = %v, deleted %v; want the offline path to reconnect it", w.kinds(), w.provider.deleted)
+	}
+}
+
+func TestRetire_RestoresAMachineWhenStoppedAsItDrains(t *testing.T) {
+	w := newLiveWorld(t, "")
+	name := w.ready()
+	w.advance(time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	w.jobs.landing = 1
+	w.jobs.onDrain = cancel
+	_, _ = w.engine.Pass(ctx)
+
+	if !slices.Equal(w.jobs.undrained, []string{name}) {
+		t.Errorf("undrained = %v, want its jobs on again", w.jobs.undrained)
+	}
+	if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
+		t.Errorf("machines = %+v, want it ready", ms)
+	}
+}
+
+func TestRetire_SkipsAMachineThatGotAJobAfterThePassLooked(t *testing.T) {
+	w := newLiveWorld(t, "")
+	name := w.ready()
+	w.advance(time.Hour)
+	w.jobs.afterWorkers = func() { w.jobs.set(name, func(wk *jobsystem.Worker) { wk.RunningJobs = 1 }) }
+	w.pass()
+
+	if len(w.jobs.drained) != 0 {
+		t.Errorf("drained %v, which cuts the job that landed", w.jobs.drained)
+	}
+	if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
+		t.Errorf("machines = %+v, want it ready", ms)
+	}
 }
 
 func TestReconcile_KeepsAMachineTheListingMissed(t *testing.T) {

@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	KindLaunch       = "launch"
-	KindProvisioned  = "provisioned"
-	KindDeleteFailed = "delete-failed"
+	KindLaunch        = "launch"
+	KindProvisioned   = "provisioned"
+	KindDeleteFailed  = "delete-failed"
+	KindConnectFailed = "connect-failed"
 
 	backoffBase = time.Minute
 	backoffMax  = 30 * time.Minute
@@ -318,7 +319,59 @@ func (e *Engine) fail(rec state.Machine, m provider.Machine, stage string, cause
 		At: e.opts.Now(), Kind: KindFailed, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config,
 		Detail: fmt.Sprintf("%s of %s failed: %v", stage, rec.Name, cause),
 	})
+	// The worker may have joined before the enlist failed, as when Trireme
+	// stops while it waits, and the job system may have given it a job.
+	if stage == "enlist" {
+		if busy, err := e.holdsJob(ctx, rec.Name); busy {
+			e.keepReady(ctx, rec, fmt.Sprintf("%s runs a job, so it stays", rec.Name), err)
+			return
+		}
+	}
 	e.discard(ctx, rec, m)
+}
+
+// holdsJob says whether the job system runs a job on the worker name. A
+// worker it cannot read counts as busy. A worker without a job has its
+// jobs turned off, so that none lands before it goes; a worker that got
+// one anyway has its jobs turned on again.
+func (e *Engine) holdsJob(ctx context.Context, name string) (bool, error) {
+	workers, err := e.opts.Jobs.Workers(ctx)
+	if err != nil {
+		return true, fmt.Errorf("reading workers: %w", err)
+	}
+	i := slices.IndexFunc(workers, func(w jobsystem.Worker) bool { return w.Name == name })
+	if i < 0 {
+		return false, nil
+	}
+	running := workers[i].RunningJobs
+	if running == 0 {
+		if running, err = e.opts.Jobs.Drain(ctx, name); err != nil {
+			running = 1
+		}
+	}
+	if running == 0 {
+		return false, nil
+	}
+	if undrainErr := e.opts.Jobs.Undrain(ctx, name); undrainErr != nil {
+		err = errors.Join(err, fmt.Errorf("turning its jobs on again: %w", undrainErr))
+	}
+	return true, err
+}
+
+// keepReady records a machine as ready and busy now.
+func (e *Engine) keepReady(ctx context.Context, rec state.Machine, detail string, cause error) {
+	now := e.opts.Now()
+	ev := state.Event{At: now, Kind: KindKept, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config, Detail: detail}
+	if cause != nil {
+		ev.Detail += fmt.Sprintf(" (%v)", cause)
+	}
+	if err := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineReady, "", now); err != nil {
+		ev.Detail += fmt.Sprintf("; recording that failed: %v", err)
+	}
+	if err := e.opts.Store.SetBusy(ctx, rec.Name, now); err != nil {
+		ev.Detail += fmt.Sprintf("; recording that failed: %v", err)
+	}
+	e.report(ctx, ev)
 }
 
 // discard takes a machine out of the job system and deletes it. A machine
@@ -421,8 +474,9 @@ func (e *Engine) deleteFailedMachines(ctx context.Context, now time.Time) error 
 }
 
 // resume takes up the machines of an earlier run. Its forwards ended with
-// it, so ready machines connect again; a launch or a retirement it left half
-// done cannot go on, so that machine goes.
+// it, so ready machines connect again. A launch it left half done cannot go
+// on, so that machine goes. A machine it left enlisting or draining may run
+// a job, so it goes only if it runs none.
 func (e *Engine) resume(ctx context.Context) error {
 	records, err := e.opts.Store.Machines(ctx)
 	if err != nil {
@@ -430,24 +484,43 @@ func (e *Engine) resume(ctx context.Context) error {
 	}
 	for _, r := range records {
 		m := provider.Machine{ID: r.ProviderID, Name: r.Name, Type: r.Type, Labels: e.labels()}
+		left := state.Event{At: e.opts.Now(), Kind: KindDeleted, Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config,
+			Detail: fmt.Sprintf("%s was %s when Trireme last stopped", r.Name, r.State)}
 		switch r.State {
-		case state.MachineLaunching, state.MachineProvisioning, state.MachineEnlisting, state.MachineDraining:
-			e.report(ctx, state.Event{At: e.opts.Now(), Kind: KindDeleted, Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config,
-				Detail: fmt.Sprintf("%s was %s when Trireme last stopped", r.Name, r.State)})
+		case state.MachineLaunching, state.MachineProvisioning:
+			e.report(ctx, left)
 			e.discard(ctx, r, m)
-		case state.MachineReady:
-			p, err := e.provider(r.Provider)
-			if err == nil {
-				err = p.Connect(e.base, m, e.opts.Jobs.CoordinatorPort())
-			}
-			if err != nil {
-				e.fail(r, m, "connect", err)
+		case state.MachineEnlisting, state.MachineDraining:
+			busy, err := e.holdsJob(ctx, r.Name)
+			if !busy {
+				left.Detail += ", and runs no job"
+				e.report(ctx, left)
+				e.discard(ctx, r, m)
 				continue
 			}
-			e.reconnected[r.Name] = e.opts.Now()
+			e.keepReady(ctx, r, left.Detail+", but runs a job, so it stays", err)
+			e.connectAgain(ctx, r, m)
+		case state.MachineReady:
+			e.connectAgain(ctx, r, m)
 		}
 	}
 	return nil
+}
+
+// connectAgain starts the forward of a machine an earlier run left. A
+// machine it cannot reach yet, as on a boot without network, stays: the
+// offline path retires it if it stays offline and runs no job.
+func (e *Engine) connectAgain(ctx context.Context, r state.Machine, m provider.Machine) {
+	p, err := e.provider(r.Provider)
+	if err == nil {
+		err = p.Connect(e.base, m, e.opts.Jobs.CoordinatorPort())
+	}
+	if err != nil {
+		e.report(ctx, state.Event{At: e.opts.Now(), Kind: KindConnectFailed, Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config,
+			Detail: fmt.Sprintf("connecting %s again failed: %v; it stays", r.Name, err)})
+		return
+	}
+	e.reconnected[r.Name] = e.opts.Now()
 }
 
 func (e *Engine) provider(name string) (provider.Provider, error) {

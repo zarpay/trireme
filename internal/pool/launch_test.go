@@ -327,6 +327,22 @@ func TestStart_TakesUpWhatAnEarlierRunLeft(t *testing.T) {
 	}
 }
 
+func TestLaunch_KeepsAMachineThatRunsAJobWhenItsEnlistFails(t *testing.T) {
+	w := newLiveWorld(t, "")
+	w.jobs.joinThenFail = true
+	w.jobs.joinRunning = 1
+	w.jobs.enlistErr = context.Canceled
+	w.wait("job", 1, 2048)
+	w.settle()
+
+	if len(w.provider.deleted) != 0 || len(w.jobs.retired) != 0 {
+		t.Errorf("deleted %v, retired %v; want the machine that runs a job kept", w.provider.deleted, w.jobs.retired)
+	}
+	if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
+		t.Errorf("machines = %+v, want it ready", ms)
+	}
+}
+
 func TestLaunch_KeepsWithinMachinesMax(t *testing.T) {
 	w := newLiveWorld(t, "[machines]\nmax = 1\n")
 	w.wait("a", 1, 2048)

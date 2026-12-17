@@ -149,12 +149,26 @@ func (e *Engine) retireIdle(ctx context.Context, now time.Time, cfg config.Confi
 // job system gave it work after this pass looked. Then it keeps it.
 func (e *Engine) drain(ctx context.Context, now time.Time, cfg config.Config, r state.Machine) bool {
 	ev := state.Event{At: now, Machine: r.Name, Provider: r.Provider, Type: r.Type}
+	// Turning jobs off sends the jobs running there back to the queue, so
+	// the worker is read again right before.
+	workers, err := e.opts.Jobs.Workers(ctx)
+	if err != nil {
+		return false
+	}
+	i := slices.IndexFunc(workers, func(w jobsystem.Worker) bool { return w.Name == r.Name })
+	if i < 0 || workers[i].RunningJobs > 0 {
+		return false
+	}
 	if err := e.opts.Store.SetMachine(ctx, r.Name, state.MachineDraining, "", now); err != nil {
 		ev.Kind, ev.Detail = KindKept, fmt.Sprintf("could not record that %s drains: %v", r.Name, err)
 		e.report(ctx, ev)
 		return false
 	}
 	running, err := e.opts.Jobs.Drain(ctx, r.Name)
+	// Once jobs are off, Trireme finishes what it started even as it stops:
+	// a machine left draining gets no work from the job system.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
 	if err != nil || running > 0 {
 		ev.Kind = KindKept
 		ev.Detail = fmt.Sprintf("%s got work as it was drained, so it stays", r.Name)
