@@ -10,7 +10,6 @@ import (
 	"github.com/zarpay/trireme/internal/service"
 )
 
-// Version is set at build time by the release.
 var Version = "dev"
 
 type deps struct {

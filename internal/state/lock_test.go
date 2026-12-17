@@ -10,7 +10,7 @@ import (
 	"github.com/zarpay/trireme/internal/state"
 )
 
-func TestLock_LetsOneTriremeAtATime(t *testing.T) {
+func TestLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "trireme", "trireme.lock")
 	unlock, err := state.Lock(path)
 	if err != nil {

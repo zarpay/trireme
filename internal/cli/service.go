@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/service"
 )
 
@@ -19,6 +20,7 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 		Short: "Run trireme serve as a systemd user service",
 	}
 	cmd.PersistentFlags().StringVar(&name, "name", "trireme", "Name of the systemd unit")
+	dir := filepath.Join(config.Home(), "systemd", "user")
 
 	install := &cobra.Command{
 		Use:   "install [-- serve flags]",
@@ -38,10 +40,6 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			dir, err := service.Dir(os.Getenv, os.UserHomeDir)
-			if err != nil {
-				return err
-			}
 			path, missing := service.SearchPath(exec.LookPath, home)
 			if len(missing) > 0 {
 				fmt.Fprintf(cmd.ErrOrStderr(), "Note: %s is not on your PATH, so the service cannot run it.\n", strings.Join(missing, ", "))
@@ -52,15 +50,14 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 					env = append(env, k+"="+v)
 				}
 			}
-			u := service.Unit{Name: name, Exec: service.Exec(exe, os.Getenv, home), Args: args, Env: env}
+			u := service.Unit{Name: name, Exec: service.Exec(exe, home), Args: args, Env: env}
 			unitPath, err := service.Install(cmd.Context(), run, dir, u)
 			if err != nil {
 				return err
 			}
-			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "Installed %s and started it.\nIts log: journalctl --user -u %s -f\n", unitPath, name)
-			if !lingers() {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Note: systemd stops it when you log out. To keep it running, run: loginctl enable-linger\n")
+			fmt.Fprintf(cmd.OutOrStdout(), "Installed %s and started it.\nIts log: journalctl --user -u %s -f\n", unitPath, name)
+			if _, err := os.Stat(filepath.Join("/var/lib/systemd/linger", os.Getenv("USER"))); err != nil {
+				fmt.Fprintln(cmd.ErrOrStderr(), "Note: systemd stops it when you log out. To keep it running, run: loginctl enable-linger")
 			}
 			return nil
 		},
@@ -71,10 +68,6 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 		Short: "Stop the service, disable it and remove it",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			dir, err := service.Dir(os.Getenv, os.UserHomeDir)
-			if err != nil {
-				return err
-			}
 			if err := service.Uninstall(cmd.Context(), run, dir, name); err != nil {
 				return err
 			}
@@ -85,13 +78,4 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 
 	cmd.AddCommand(install, uninstall)
 	return cmd
-}
-
-func lingers() bool {
-	u := os.Getenv("USER")
-	if u == "" {
-		return true
-	}
-	_, err := os.Stat(filepath.Join("/var/lib/systemd/linger", u))
-	return err == nil
 }

@@ -1,4 +1,3 @@
-// Package service runs Trireme as a systemd user service.
 package service
 
 import (
@@ -14,13 +13,10 @@ import (
 	"strings"
 )
 
-// marker is how Trireme knows a unit file is its own, so that it never
-// overwrites or removes another program's unit.
 const marker = "# Written by trireme service install."
 
 var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$`)
 
-// Systemctl runs `systemctl --user` with args.
 type Systemctl func(ctx context.Context, args ...string) ([]byte, error)
 
 func Command() Systemctl {
@@ -36,8 +32,6 @@ func Command() Systemctl {
 	}
 }
 
-// Unit is a service that runs `Exec serve Args...` with Env, a list of
-// KEY=VALUE, in its environment.
 type Unit struct {
 	Name string
 	Exec string
@@ -78,25 +72,6 @@ WantedBy=default.target
 	return b.String()
 }
 
-// Dir is where systemd looks for the user's own units. Without a home
-// folder there is no such place, and a relative path would write the unit
-// wherever Trireme runs.
-func Dir(getenv func(string) string, home func() (string, error)) (string, error) {
-	if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
-		return filepath.Join(dir, "systemd", "user"), nil
-	}
-	h, err := home()
-	if err != nil {
-		return "", fmt.Errorf("finding the folder for systemd user units: %w", err)
-	}
-	if !filepath.IsAbs(h) {
-		return "", fmt.Errorf("finding the folder for systemd user units: the home folder %q is not an absolute path", h)
-	}
-	return filepath.Join(h, ".config", "systemd", "user"), nil
-}
-
-// Install writes u into dir, enables it and starts it, or restarts it if it
-// runs already, and returns the unit file's path.
 func Install(ctx context.Context, run Systemctl, dir string, u Unit) (string, error) {
 	path, err := ownPath(dir, u.Name)
 	if err != nil {
@@ -124,7 +99,6 @@ func Install(ctx context.Context, run Systemctl, dir string, u Unit) (string, er
 	return path, nil
 }
 
-// Uninstall stops and disables the unit name in dir and removes its file.
 func Uninstall(ctx context.Context, run Systemctl, dir, name string) error {
 	path, err := ownPath(dir, name)
 	if err != nil {
@@ -143,8 +117,6 @@ func Uninstall(ctx context.Context, run Systemctl, dir, name string) error {
 	return err
 }
 
-// ownPath is the unit file of name in dir, and refuses one that another
-// program wrote.
 func ownPath(dir, name string) (string, error) {
 	if !validName.MatchString(name) {
 		return "", fmt.Errorf("%q is not a unit name: use letters, digits, '-', '_', '.' and '@'", name)
@@ -163,7 +135,6 @@ func ownPath(dir, name string) (string, error) {
 	return path, nil
 }
 
-// quote writes s as one word of a systemd command line or assignment.
 func quote(s string) string {
 	s = strings.NewReplacer("%", "%%", "$", "$$").Replace(s)
 	if !strings.ContainsAny(s, " \t\"'\\;") {

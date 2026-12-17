@@ -64,16 +64,6 @@ CREATE TABLE IF NOT EXISTS last_pass (
 `
 
 const (
-	machineColumns = "name, provider, type, provider_id, config, state, created_at, updated_at, busy_at, failed_at"
-	eventColumns   = "at, kind, work, machine, provider, type, config, detail"
-)
-
-
-// Machine states. Launching, provisioning, enlisting, draining and failed
-// machines exist or may exist at the provider; retired ones are gone.
-// Abandoned ones may exist, but Trireme no longer acts on them and they
-// are not in the pool.
-const (
 	MachineLaunching    = "launching"
 	MachineProvisioning = "provisioning"
 	MachineEnlisting    = "enlisting"
@@ -95,9 +85,8 @@ type Event struct {
 	Machine  string
 	Provider string
 	Type     string
-	// Config is the key of the machine config the event is about.
-	Config string
-	Detail string
+	Config   string
+	Detail   string
 }
 
 type Pass struct {
@@ -129,18 +118,11 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}
-	if err := prepare(db); err != nil {
+	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("preparing %s: %w", path, err)
 	}
 	return &Store{db: db}, nil
-}
-
-func prepare(db *sql.DB) error {
-	if _, err := db.Exec(schema); err != nil {
-		return err
-	}
-	return nil
 }
 
 func (s *Store) Close() error {
@@ -170,7 +152,7 @@ func (s *Store) RecentEvents(ctx context.Context, limit int) ([]Event, error) {
 }
 
 func (s *Store) query(ctx context.Context, where string, args ...any) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+eventColumns+` FROM events `+where, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT at, kind, work, machine, provider, type, config, detail FROM events `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading events: %w", err)
 	}
@@ -240,21 +222,14 @@ type Machine struct {
 	Provider   string
 	Type       string
 	ProviderID string
-	// Config is the key of the machine config the machine launched with.
-	// It serves only work with the same key.
-	Config    string
-	State     string
-	CreatedAt time.Time
-	UpdatedAt time.Time
-	// BusyAt is when the machine last ran work, as far as Trireme saw.
-	// Zero means it has run none.
-	BusyAt time.Time
-	// FailedAt is when the machine first failed since it was last ready.
-	// Zero means it has not failed.
-	FailedAt time.Time
+	Config     string
+	State      string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	BusyAt     time.Time
+	FailedAt   time.Time
 }
 
-// IdleSince is when a ready machine last ran work or became ready.
 func (m Machine) IdleSince() time.Time {
 	if m.BusyAt.After(m.UpdatedAt) {
 		return m.BusyAt
@@ -262,8 +237,6 @@ func (m Machine) IdleSince() time.Time {
 	return m.UpdatedAt
 }
 
-// AddMachine records a machine about to launch. It takes the name of a
-// retired machine, whose launch and retirement stay in the event log.
 func (s *Store) AddMachine(ctx context.Context, m Machine) error {
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO machines (name, provider, type, provider_id, config, state, created_at, updated_at)
@@ -282,9 +255,6 @@ func (s *Store) AddMachine(ctx context.Context, m Machine) error {
 	return nil
 }
 
-// SetMachine moves a machine to state. An empty providerID keeps the one
-// on record. The first move to failed sets FailedAt, and only a move to
-// ready clears it, so steps between failures keep the first failure time.
 func (s *Store) SetMachine(ctx context.Context, name, state, providerID string, at time.Time) error {
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE machines SET state = ?1, provider_id = CASE WHEN ?2 = '' THEN provider_id ELSE ?2 END, updated_at = ?3,
@@ -304,7 +274,6 @@ func (s *Store) SetBusy(ctx context.Context, name string, at time.Time) error {
 	return nil
 }
 
-// Machines lists the machines that are not retired, oldest first.
 func (s *Store) Machines(ctx context.Context) ([]Machine, error) {
 	return s.machines(ctx, `WHERE state != 'retired' ORDER BY created_at, name`)
 }
@@ -318,7 +287,7 @@ func (s *Store) MachineNamed(ctx context.Context, name string) (Machine, bool, e
 }
 
 func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Machine, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+machineColumns+` FROM machines `+where, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config, state, created_at, updated_at, busy_at, failed_at FROM machines `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading machines: %w", err)
 	}
@@ -354,7 +323,6 @@ func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Mach
 	return machines, nil
 }
 
-// CountEvents counts the events of a kind, for example to number launches.
 func (s *Store) CountEvents(ctx context.Context, kind string) (int, error) {
 	var n int
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE kind = ?`, kind).Scan(&n); err != nil {
@@ -363,9 +331,6 @@ func (s *Store) CountEvents(ctx context.Context, kind string) (int, error) {
 	return n, nil
 }
 
-// Streak counts how many events of kind came last for a provider, type and
-// machine config since the last event of kind reset, and when the newest of
-// them was.
 func (s *Store) Streak(ctx context.Context, provider, typ, config, kind, reset string) (int, time.Time, error) {
 	var n int
 	var at string
@@ -390,17 +355,14 @@ func (s *Store) Streak(ctx context.Context, provider, typ, config, kind, reset s
 	return n, last, nil
 }
 
-// maxLogBytes keeps a chatty provisioning script from filling the database.
-// The end of the output says most about a failure, so that is what stays.
 const maxLogBytes = 1 << 20
 
 type ProvisionLog struct {
 	Machine   string
 	StartedAt time.Time
 	EndedAt   time.Time
-	// Error is why provisioning failed. Empty means it succeeded.
-	Error  string
-	Output []byte
+	Error     string
+	Output    []byte
 }
 
 func (s *Store) SaveProvisionLog(ctx context.Context, l ProvisionLog) error {
@@ -420,7 +382,6 @@ func (s *Store) SaveProvisionLog(ctx context.Context, l ProvisionLog) error {
 	return nil
 }
 
-// LastProvisionLog gives the newest provisioning log of a machine name.
 func (s *Store) LastProvisionLog(ctx context.Context, machine string) (ProvisionLog, bool, error) {
 	l := ProvisionLog{Machine: machine}
 	var started, ended string
