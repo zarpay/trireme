@@ -366,29 +366,32 @@ func projectFiles(workDir string) []string {
 }
 
 func Home() (string, error) {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "", fmt.Errorf("finding the config folder: %w", err)
-	}
-	return dir, nil
+	return xdg("XDG_CONFIG_HOME", ".config")
 }
 
 func CachePath(name string) (string, error) {
-	dir, err := os.UserCacheDir()
+	dir, err := xdg("XDG_CACHE_HOME", ".cache")
 	if err != nil {
-		return "", fmt.Errorf("finding the cache folder: %w", err)
+		return "", err
 	}
 	return filepath.Join(dir, "trireme", name), nil
 }
 
 func StatePath(name string) (string, error) {
-	dir := os.Getenv("XDG_STATE_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("finding the state folder: %w", err)
-		}
-		dir = filepath.Join(home, ".local", "state")
+	dir, err := xdg("XDG_STATE_HOME", filepath.Join(".local", "state"))
+	if err != nil {
+		return "", err
 	}
 	return filepath.Join(dir, "trireme", name), nil
+}
+
+func xdg(variable, fallback string) (string, error) {
+	if dir := os.Getenv(variable); filepath.IsAbs(dir) {
+		return dir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("finding the home folder: %w", err)
+	}
+	return filepath.Join(home, fallback), nil
 }

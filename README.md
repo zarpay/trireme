@@ -87,7 +87,7 @@ environment = "takt"
 Like [mise](https://mise.jdx.dev/configuration.html), Trireme reads config in layers, and a deeper layer wins:
 
 1. `/etc/trireme/config.toml`
-2. `~/.config/trireme/config.toml` (or `$XDG_CONFIG_HOME/trireme/config.toml`; on macOS, `~/Library/Application Support/trireme/config.toml`)
+2. `~/.config/trireme/config.toml` (or `$XDG_CONFIG_HOME/trireme/config.toml`)
 3. `trireme.toml` and `trireme.local.toml` in the folder a job was submitted from and every folder above it. An inner folder wins over an outer one, and `trireme.local.toml` wins over the `trireme.toml` beside it. Commit `trireme.toml` with the project; keep `trireme.local.toml` out of git for your own changes.
 4. `TRIREME_*` variables in Trireme's environment
 
@@ -189,7 +189,7 @@ systemd stops user services when you log out. To keep Trireme running, run `logi
 trireme catalog refresh
 ```
 
-This writes the catalogue to `~/.cache/trireme/catalog.json` (on macOS, `~/Library/Caches/trireme/catalog.json`) and prints it:
+This writes the catalogue to `~/.cache/trireme/catalog.json` and prints it:
 
 ```
 boat  small    2 vCPU   4 GB   $0.018/h  available
