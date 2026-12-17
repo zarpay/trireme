@@ -208,7 +208,7 @@ func (e *Engine) abandon(ctx context.Context, r state.Machine, why string) {
 
 func (e *Engine) gone(ctx context.Context, r state.Machine, owned map[string]provider.Machine) bool {
 	if r.ProviderID == "" {
-		return !slices.ContainsFunc(slices.Collect(maps.Values(owned)), func(m provider.Machine) bool { return m.Name == r.Name })
+		return idOf(owned, r.Name) == ""
 	}
 	alive, err := e.opts.Provider.Alive(ctx, machineOf(r))
 	return err == nil && !alive
@@ -240,11 +240,7 @@ func (e *Engine) discard(ctx context.Context, r state.Machine, kind, detail stri
 			e.deleteFailed(ctx, r, err)
 			return false
 		}
-		for _, m := range owned {
-			if m.Name == r.Name {
-				r.ProviderID = m.ID
-			}
-		}
+		r.ProviderID = idOf(owned, r.Name)
 		if r.ProviderID == "" {
 			e.retired(ctx, r, fmt.Sprintf("%s never came up at %s, so there is nothing to delete", r.Name, r.Provider))
 			return false
@@ -339,6 +335,15 @@ func (e *Engine) connect(ctx context.Context, m provider.Machine) error {
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 	return e.opts.Provider.Connect(ctx, m, e.opts.Jobs.CoordinatorPort())
+}
+
+func idOf(owned map[string]provider.Machine, name string) string {
+	for id, m := range owned {
+		if m.Name == name {
+			return id
+		}
+	}
+	return ""
 }
 
 func (e *Engine) owned(ctx context.Context) (map[string]provider.Machine, error) {
