@@ -3,9 +3,13 @@ package boat_test
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +71,29 @@ func TestLive(t *testing.T) {
 		t.Fatalf("launch: %v", err)
 	}
 	t.Logf("launched %s as %s", name, m.ID)
+	t.Logf("labels of %s in Boat's create answer: %v", m.ID, m.Labels)
+	for k, v := range labels {
+		if m.Labels[k] != v {
+			t.Errorf("label %s of %s = %q, want %q", k, m.ID, m.Labels[k], v)
+		}
+	}
+	if alive, err := p.Alive(ctx, m); err != nil || !alive {
+		t.Errorf("alive = %v, %v; want true", alive, err)
+	}
+	before := lifetime(ctx, t, token, m.ID)
+	t.Logf("before KeepAlive: %s", before)
+	if err := p.KeepAlive(ctx, m, 3*time.Hour); err != nil {
+		t.Fatalf("keep alive: %v", err)
+	}
+	extended := time.Now()
+	after := lifetime(ctx, t, token, m.ID)
+	t.Logf("after KeepAlive: %s", after)
+	if after.TTLSeconds == nil || *after.TTLSeconds != int((3*time.Hour).Seconds()) {
+		t.Errorf("ttlSeconds = %v, want 10800", after.TTLSeconds)
+	}
+	if after.ArchiveAfter == nil || after.ArchiveAfter.Sub(extended.Add(3*time.Hour)).Abs() > time.Minute {
+		t.Errorf("archiveAfter = %v, want about %v", after.ArchiveAfter, extended.Add(3*time.Hour))
+	}
 	if err := p.Connect(ctx, m, jobs.CoordinatorPort()); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -97,14 +124,52 @@ func TestLive(t *testing.T) {
 	if err := p.Delete(ctx, m); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	deleted := m.ID
+	deleted := m
 	m = provider.Machine{}
 	for range 30 {
-		if has, err := p.HasName(ctx, name); err == nil && !has {
-			t.Logf("deleted %s", deleted)
+		alive, err := p.Alive(ctx, deleted)
+		has, hasErr := p.HasName(ctx, name)
+		if err == nil && !alive && hasErr == nil && !has {
+			t.Logf("deleted %s: alive = false", deleted.ID)
 			return
 		}
 		time.Sleep(2 * time.Second)
 	}
-	t.Errorf("%s (%s) is still listed after its delete", name, deleted)
+	t.Errorf("%s (%s) is still alive or listed after its delete", name, deleted.ID)
+}
+
+type sandboxLifetime struct {
+	State        string     `json:"state"`
+	TTLSeconds   *int       `json:"ttlSeconds"`
+	ArchiveAfter *time.Time `json:"archiveAfter"`
+}
+
+func (l sandboxLifetime) String() string {
+	ttl := "null"
+	if l.TTLSeconds != nil {
+		ttl = strconv.Itoa(*l.TTLSeconds)
+	}
+	return fmt.Sprintf("state %s, ttlSeconds %s, archiveAfter %v", l.State, ttl, l.ArchiveAfter)
+}
+
+func lifetime(ctx context.Context, t *testing.T, token, id string) sandboxLifetime {
+	t.Helper()
+	u := "https://boat.dev/api/v1/sandboxes/" + id + "?org=" + url.QueryEscape(os.Getenv("TRIREME_LIVE_BOAT_ORG"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got struct {
+		Sandbox sandboxLifetime `json:"sandbox"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("reading %s: %s: %v", id, resp.Status, err)
+	}
+	return got.Sandbox
 }
