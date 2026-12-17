@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS last_pass (
 );
 `
 
+// The columns machines() and query() read, which checkColumns requires.
+const (
+	machineColumns = "name, provider, type, provider_id, config, state, created_at, updated_at, busy_at, failed_at"
+	eventColumns   = "at, kind, work, machine, provider, type, config, detail"
+)
+
 // migrations run in order on a database whose user_version is below their
 // position, so a database from an older Trireme gains what it lacks.
 var migrations = []string{}
@@ -161,8 +167,8 @@ func prepare(db *sql.DB) error {
 // reads, as one from a build before the first release can.
 func checkColumns(db *sql.DB) error {
 	for _, q := range []string{
-		`SELECT name, provider, type, provider_id, config, state, created_at, updated_at, busy_at, failed_at FROM machines LIMIT 0`,
-		`SELECT at, kind, work, machine, provider, type, config, detail FROM events LIMIT 0`,
+		`SELECT ` + machineColumns + ` FROM machines LIMIT 0`,
+		`SELECT ` + eventColumns + ` FROM events LIMIT 0`,
 	} {
 		rows, err := db.Query(q)
 		if err != nil {
@@ -200,7 +206,7 @@ func (s *Store) RecentEvents(ctx context.Context, limit int) ([]Event, error) {
 }
 
 func (s *Store) query(ctx context.Context, where string, args ...any) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT at, kind, work, machine, provider, type, config, detail FROM events `+where, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+eventColumns+` FROM events `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading events: %w", err)
 	}
@@ -348,7 +354,7 @@ func (s *Store) MachineNamed(ctx context.Context, name string) (Machine, bool, e
 }
 
 func (s *Store) machines(ctx context.Context, where string, args ...any) ([]Machine, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, provider, type, provider_id, config, state, created_at, updated_at, busy_at, failed_at FROM machines `+where, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+machineColumns+` FROM machines `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading machines: %w", err)
 	}
