@@ -4,12 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -81,17 +79,17 @@ func TestLive(t *testing.T) {
 		t.Errorf("alive = %v, %v; want true", alive, err)
 	}
 	before := lifetime(ctx, t, token, m.ID)
-	t.Logf("before KeepAlive: %s", before)
+	t.Logf("before KeepAlive: %+v", before)
 	if err := p.KeepAlive(ctx, m, 3*time.Hour); err != nil {
 		t.Fatalf("keep alive: %v", err)
 	}
 	extended := time.Now()
 	after := lifetime(ctx, t, token, m.ID)
-	t.Logf("after KeepAlive: %s", after)
-	if after.TTLSeconds == nil || *after.TTLSeconds != int((3*time.Hour).Seconds()) {
+	t.Logf("after KeepAlive: %+v", after)
+	if after.TTLSeconds != int((3 * time.Hour).Seconds()) {
 		t.Errorf("ttlSeconds = %v, want 10800", after.TTLSeconds)
 	}
-	if after.ArchiveAfter == nil || after.ArchiveAfter.Sub(extended.Add(3*time.Hour)).Abs() > time.Minute {
+	if after.ArchiveAfter.Sub(extended.Add(3*time.Hour)).Abs() > time.Minute {
 		t.Errorf("archiveAfter = %v, want about %v", after.ArchiveAfter, extended.Add(3*time.Hour))
 	}
 	if err := p.Connect(ctx, m, jobs.CoordinatorPort()); err != nil {
@@ -139,17 +137,9 @@ func TestLive(t *testing.T) {
 }
 
 type sandboxLifetime struct {
-	State        string     `json:"state"`
-	TTLSeconds   *int       `json:"ttlSeconds"`
-	ArchiveAfter *time.Time `json:"archiveAfter"`
-}
-
-func (l sandboxLifetime) String() string {
-	ttl := "null"
-	if l.TTLSeconds != nil {
-		ttl = strconv.Itoa(*l.TTLSeconds)
-	}
-	return fmt.Sprintf("state %s, ttlSeconds %s, archiveAfter %v", l.State, ttl, l.ArchiveAfter)
+	State        string    `json:"state"`
+	TTLSeconds   int       `json:"ttlSeconds"`
+	ArchiveAfter time.Time `json:"archiveAfter"`
 }
 
 func lifetime(ctx context.Context, t *testing.T, token, id string) sandboxLifetime {
