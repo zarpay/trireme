@@ -18,10 +18,9 @@ Trireme is at an early stage. It builds the catalogue: the machine types Boat of
 
 ## Install
 
-Install Trireme with [mise](https://mise.jdx.dev). The repository is private, so mise needs a GitHub token that can read it. With the GitHub CLI signed in (`gh auth login`), give mise its token:
+Install Trireme with [mise](https://mise.jdx.dev):
 
 ```sh
-export GITHUB_TOKEN="$(gh auth token)"
 mise use -g github:zarpay/trireme
 ```
 
