@@ -44,7 +44,7 @@ Set `org` to use an organization's Boat account instead of your active one:
 org = "ZAR"
 ```
 
-Trireme launches at most 3 machines. Set `machines.max` to change that:
+Trireme launches at most 3 machines. Set `machines.max` to change that. A project cannot set it, so a repository cannot lift your limit:
 
 ```toml
 [machines]
@@ -57,6 +57,13 @@ Trireme retires a machine that has run no job for 60 minutes. Set `machines.reti
 [machines]
 min = 1
 retire_idle_after = "20m"
+```
+
+Trireme gives a provisioning script 15 minutes. If it has not finished by then, Trireme deletes the machine, as for a script that fails. Set `machines.provision_timeout` to change that. Joining Takt gets 5 minutes:
+
+```toml
+[machines]
+provision_timeout = "30m"
 ```
 
 Trireme names each machine from the `machines.name` template. The default is `trireme-{{user}}-{{rand}}`. A template can use `{{user}}`, `{{host}}`, `{{seq}}` (1 for the first machine Trireme launched, 2 for the next), `{{provider}}`, `{{type}}` and `{{rand}}` (six random letters and digits):
@@ -86,13 +93,14 @@ Like [mise](https://mise.jdx.dev/configuration.html), Trireme reads config in la
 
 Trireme reads the layers again for each waiting job, from the folder Takt says the job came from. A job from a folder without a `trireme.toml`, or from another host, gets the first two layers and the variables. Layers merge one setting at a time: a project that sets only `image` keeps your `provision`.
 
-A project sets only `image` and `provision` of a provider. The rest of a provider's section, such as Boat's `org` and `environment`, is your account, and `machines.min` and `machines.retire_idle_after` are for the whole pool: set them in the first two layers or in variables, not in a project. Machines that `min` keeps up launch with the config of work from no project.
+A project sets only `image` and `provision` of a provider. The rest of a provider's section, such as Boat's `org` and `environment`, is your account, and `machines.max`, `machines.min`, `machines.retire_idle_after` and `machines.provision_timeout` are for the whole pool: set them in the first two layers or in variables, not in a project. Machines that `min` keeps up launch with the config of work from no project.
 
 | Variable | Setting |
 | --- | --- |
 | `TRIREME_MACHINES_MAX` | `machines.max` |
 | `TRIREME_MACHINES_MIN` | `machines.min` |
 | `TRIREME_MACHINES_RETIRE_IDLE_AFTER` | `machines.retire_idle_after`, such as `20m` |
+| `TRIREME_MACHINES_PROVISION_TIMEOUT` | `machines.provision_timeout`, such as `30m` |
 | `TRIREME_MACHINES_NAME` | `machines.name` |
 | `TRIREME_PROVIDERS_BOAT_ORG` | `providers.boat.org` |
 | `TRIREME_PROVIDERS_BOAT_ENVIRONMENT` | `providers.boat.environment` |
@@ -117,7 +125,7 @@ echo "{{machine.name}} is ready"
 
 Trireme launches machines for the config of the work that needs them. A machine on its way counts only for work with the same image and script. Takt may still run any job on any machine: a job on a machine without its project's image runs, only slower.
 
-If the script fails, Trireme deletes the machine at once and backs off that provider, type and config, as for a failed launch. It keeps what the script printed, so you can read it after the machine is gone:
+If the script fails, or runs longer than `machines.provision_timeout`, Trireme deletes the machine at once and backs off that provider, type and config, as for a failed launch. It keeps what the script printed, so you can read it after the machine is gone:
 
 ```sh
 trireme logs trireme-you-x3k
@@ -151,20 +159,28 @@ This reads Takt's waiting work every 5 seconds. Work that Takt says waits only f
 trireme serve
 ```
 
-Without `--dry-run`, Trireme launches the machine. It starts it from the configured image and labels it with `trireme.user` and `trireme.host`. It runs `boat forward --reverse` for the machine, so the machine reaches the coordinator on port 7743 with no tailnet and no open port, and starts the forward again when it exits or when the machine stops reaching the coordinator through it. It runs the provisioning script, if there is one. Then it runs Takt's join line on the machine, and the waiting work runs there. While a machine launches and joins, Trireme counts it for the work it was launched for, so the work gets one machine, not one per pass.
+Without `--dry-run`, Trireme launches the machine. It starts it from the configured image and labels it with `trireme.user`, `trireme.host` and `trireme.instance`. If Boat's answer lacks the labels, Trireme deletes the machine at once. It runs `boat forward --reverse` for the machine, so the machine reaches the coordinator on port 7743 with no tailnet and no open port, and starts the forward again when it exits or when the machine stops reaching the coordinator through it. It runs the provisioning script, if there is one. Then it runs Takt's join line on the machine, and the waiting work runs there. While a machine launches and joins, Trireme counts it for the work it was launched for, so the work gets one machine, not one per pass.
 
-If a launch, the provisioning or a join fails, Trireme takes the machine out of Takt and deletes it at once. It then waits before it tries that provider and type again: 1 minute after the first failure, then 2, 4 and so on, up to 30 minutes. A machine that joins resets the wait. The wait is for each provider, type and config, so one project's broken script does not hold another project's work.
+If a launch, the provisioning or a join fails, Trireme takes the machine out of Takt and deletes it at once. A machine that Takt already gave a job stays. The launch gets 15 minutes and the join 5 minutes; a stage that takes longer fails. It then waits before it tries that provider and type again: 1 minute after the first failure, then 2, 4 and so on, up to 30 minutes. A machine that joins resets the wait. The wait is for each provider, type and config, so one project's broken script does not hold another project's work.
 
-A machine is idle when it runs no job. Its idle time starts when its last job ended, from Takt's recent jobs or from what Trireme saw itself, whichever is later. When it reaches `machines.retire_idle_after`, Trireme turns jobs off for the machine in Takt, removes it from Takt and deletes it at Boat. It never retires a machine that runs a job. If Takt gave the machine a job just before jobs went off, Takt puts that job back in the queue; Trireme then turns jobs on again and keeps the machine.
+A machine is idle when it runs no job. Its idle time starts when its last job ended, from Takt's recent jobs or from what Trireme saw itself, whichever is later. When it reaches `machines.retire_idle_after`, Trireme reads the machine in Takt again, turns jobs off for it, removes it from Takt and deletes it at Boat. It never retires a machine that runs a job. If Takt gave the machine a job just before jobs went off, Takt puts that job back in the queue; Trireme then turns jobs on again and keeps the machine.
 
 On every pass, Trireme compares its records with Boat and with Takt:
 
-- A machine deleted at Boat by hand drops out of the records.
+- A machine that Boat's list misses is looked up by its id. If Boat says it is gone or stopped, Trireme deletes what is left of it and drops it from the records, but not while it runs a job in Takt.
 - A machine removed from Takt with `takt remove` cannot join again, so Trireme deletes it at Boat.
 - A machine with Trireme's labels but no record, for example after the records were lost, is retired once it runs no job. Trireme does not know how it was set up, and a new machine for waiting work takes about a minute.
 - A machine that is offline in Takt for 2 minutes gets its forward started again. If it is still offline 2 minutes later, Trireme retires it.
 
-Trireme acts only on machines with its own `trireme.user` and `trireme.host` labels. When it starts again, it connects its ready machines again and deletes those it left halfway through a launch or a retirement.
+Boat stops a machine at its TTL. Trireme launches each machine with a TTL of a day. Every 5 minutes it moves the TTL of each machine in the pool to 2 hours from now, or twice `machines.retire_idle_after` if that is longer. So Boat does not stop a machine while Trireme runs, and stops it within hours if Trireme dies.
+
+Trireme acts only on machines with its own `trireme.user`, `trireme.host` and `trireme.instance` labels. The instance id is random, made on the first `serve`, and kept in `~/.local/state/trireme/instance-id`. It tells apart two Triremes with the same user and host name, such as devboxes made from one snapshot. Keep the file: machines with an older id are no longer Trireme's, and you delete them by hand. Do not copy `~/.local/state/trireme` into an image that other machines start from.
+
+When it starts again, Trireme connects its ready machines again. A ready machine that it cannot reach yet stays, and the offline path above takes care of it. It deletes the machines it left halfway through a launch. A machine it left joining or draining stays if it runs a job in Takt, and is drained and deleted if it does not.
+
+Only one `trireme serve` runs on the same records. A second one, also with `--dry-run`, stops and names the first one's pid.
+
+If your config breaks or the catalogue is missing, Trireme launches nothing, but still retires idle machines with the last config that worked. If Takt changes to a version Trireme is not tested with while it runs, Trireme does nothing until that changes.
 
 Run it as a systemd user service, so it starts again after a crash or a reboot:
 
@@ -232,7 +248,7 @@ trireme logs <machine>
 
 This prints what the machine's provisioning script printed, and whether it succeeded.
 
-Trireme keeps its records in `~/.local/state/trireme/trireme.db`, so decisions survive a restart. The provisioning logs are there too, so they stay readable after their machine is deleted.
+Trireme keeps its records in `~/.local/state/trireme/trireme.db`, so decisions survive a restart. Its instance id is in `instance-id` beside it, so deleting the database keeps it. The provisioning logs are there too, so they stay readable after their machine is deleted.
 
 ## Development
 
