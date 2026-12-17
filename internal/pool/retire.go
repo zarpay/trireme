@@ -83,9 +83,7 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, cfg config.Config
 	for _, r := range records {
 		live, known := atProvider[r.Provider]
 		if known && r.State == state.MachineAbandoned {
-			if _, listed := live[r.ProviderID]; !listed {
-				e.deletedByHand(ctx, r)
-			}
+			e.deletedByHand(ctx, r)
 		}
 		if !known || r.State != state.MachineReady {
 			continue
@@ -323,14 +321,14 @@ func (e *Engine) abandon(ctx context.Context, now time.Time, r state.Machine, wh
 }
 
 // deletedByHand retires the record of an abandoned machine once its
-// provider no longer has a machine of that name.
+// provider says by id that the machine is gone or stopped.
 func (e *Engine) deletedByHand(ctx context.Context, r state.Machine) {
 	p, err := e.provider(r.Provider)
 	if err != nil {
 		return
 	}
-	exists, err := p.HasName(ctx, r.Name)
-	if err != nil || exists {
+	alive, err := p.Alive(ctx, provider.Machine{ID: r.ProviderID, Name: r.Name})
+	if err != nil || alive {
 		return
 	}
 	e.retired(ctx, state.Event{Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config}, r.Name,

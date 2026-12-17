@@ -669,6 +669,25 @@ func TestDeleteFailed_StopsKeepingAMachineAliveItCannotDelete(t *testing.T) {
 	}
 }
 
+func TestReconcile_DropsAnAbandonedMachineOnceItsTTLStopsIt(t *testing.T) {
+	w := newLiveWorld(t, "[machines]\nretire_idle_after = \"30m\"\n")
+	w.ready()
+	w.provider.deleteErr = errors.New("the API key may not delete")
+	for range 26 * 12 {
+		w.advance(5 * time.Minute)
+		_, _ = w.engine.Pass(context.Background())
+	}
+	if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineAbandoned {
+		t.Fatalf("machines = %+v, want it abandoned", ms)
+	}
+
+	w.provider.stopped["bx_1"] = true
+	w.pass()
+	if ms := w.machines(); len(ms) != 0 {
+		t.Errorf("machines = %+v, want the stopped machine's record retired", ms)
+	}
+}
+
 func TestReconcile_GivesUpAnOfflineMachineItKeeps(t *testing.T) {
 	tests := []struct {
 		name    string
