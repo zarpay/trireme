@@ -144,6 +144,7 @@ type fakeProvider struct {
 	hang           string
 	launchErr      error
 	createThenFail bool
+	lostID         bool
 	failScript     string
 	connectErr     error
 	listErr        error
@@ -189,6 +190,9 @@ func (f *fakeProvider) Launch(ctx context.Context, spec provider.Spec) (provider
 	f.ids++
 	m := provider.Machine{ID: fmt.Sprintf("bx_%d", f.ids), Name: spec.Name, Type: spec.Type, Labels: maps.Clone(spec.Labels)}
 	f.machines[m.ID] = m
+	if f.lostID {
+		return provider.Machine{}, f.launchErr
+	}
 	return m, f.launchErr
 }
 

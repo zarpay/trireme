@@ -109,7 +109,7 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, records []state.M
 	machines := e.lastGood.Machines
 	idle := []state.Machine{}
 	for _, r := range records {
-		if r.State == state.MachineAbandoned && e.gone(ctx, r) {
+		if r.State == state.MachineAbandoned && e.gone(ctx, r, byID) {
 			e.retired(ctx, r, fmt.Sprintf("%s (%s), which Trireme gave up, is gone at %s", r.Name, r.ProviderID, r.Provider))
 		}
 		if r.State != state.MachineReady {
@@ -119,7 +119,7 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, records []state.M
 		_, exists := byID[r.ProviderID]
 		switch {
 		case !exists:
-			if e.gone(ctx, r) {
+			if e.gone(ctx, r, byID) {
 				e.discard(ctx, r, KindVanished, fmt.Sprintf("%s (%s) is gone or stopped at %s", r.Name, r.ProviderID, r.Provider))
 			}
 		case !enlisted:
@@ -206,7 +206,10 @@ func (e *Engine) abandon(ctx context.Context, r state.Machine, why string) {
 	e.report(ctx, r, KindAbandoned, detail)
 }
 
-func (e *Engine) gone(ctx context.Context, r state.Machine) bool {
+func (e *Engine) gone(ctx context.Context, r state.Machine, owned map[string]provider.Machine) bool {
+	if r.ProviderID == "" {
+		return !slices.ContainsFunc(slices.Collect(maps.Values(owned)), func(m provider.Machine) bool { return m.Name == r.Name })
+	}
 	alive, err := e.opts.Provider.Alive(ctx, machineOf(r))
 	return err == nil && !alive
 }

@@ -534,21 +534,38 @@ func TestEngine_Abandon(t *testing.T) {
 		})
 	}
 
+	failDelete := func(w *world) {
+		w.ready()
+		w.provider.deleteErr = errors.New("the api key may not delete")
+		w.advance(time.Hour)
+		w.pass()
+	}
 	undeletable := []struct {
 		name       string
+		fail       func(*world)
 		workersErr error
 		keptFor    time.Duration
 	}{
-		{name: "undeletable and gone from takt"},
-		{name: "undeletable while takt cannot be read", workersErr: errors.New("no coordinator"), keptFor: 24 * time.Hour},
+		{name: "undeletable and gone from takt", fail: failDelete},
+		{name: "undeletable while takt cannot be read", fail: failDelete, workersErr: errors.New("no coordinator"), keptFor: 24 * time.Hour},
+		{
+			name: "launch lost its boat id while boat cannot list",
+			fail: func(w *world) {
+				w.provider.hold = make(chan struct{})
+				w.provider.launchErr, w.provider.createThenFail, w.provider.lostID = errors.New("timed out"), true, true
+				w.wait("job", 1, 2048)
+				w.pass()
+				w.jobs.work = nil
+				w.provider.listErr = errors.New("boat is down")
+				close(w.provider.hold)
+				w.engine.Wait()
+			},
+		},
 	}
 	for _, tt := range undeletable {
 		t.Run(tt.name, func(t *testing.T) {
 			w := newWorld(t, "[machines]\nretire_idle_after = \"30m\"\n", false)
-			w.ready()
-			w.provider.deleteErr = errors.New("the api key may not delete")
-			w.advance(time.Hour)
-			w.pass()
+			tt.fail(w)
 			if got := w.state(); got != state.MachineFailed {
 				t.Fatalf("state = %s, want failed", got)
 			}
@@ -569,8 +586,12 @@ func TestEngine_Abandon(t *testing.T) {
 			}
 			abandoned(w)
 
+			w.jobs.workersErr, w.provider.listErr = nil, nil
+			w.pass()
+			if got := w.state(); got != state.MachineAbandoned {
+				t.Errorf("state = %s while boat still has it, want abandoned", got)
+			}
 			w.provider.vanish("bx_1")
-			w.jobs.workersErr = nil
 			w.pass()
 			w.gone(first, "bx_1")
 		})
