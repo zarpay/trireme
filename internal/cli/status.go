@@ -84,8 +84,6 @@ func status(ctx context.Context, out io.Writer) error {
 	return nil
 }
 
-// abandoned lists the machines Trireme gave up, which stay until someone
-// deletes them by hand.
 func abandoned(ctx context.Context, store *state.Store, out io.Writer) error {
 	list, err := store.Machines(ctx)
 	if err != nil {
@@ -142,9 +140,6 @@ func describeEvent(ev state.Event, dryRun bool) string {
 		return fmt.Sprintf("%s  %s waits, %s %s backs off: %s", at, ev.Work, ev.Provider, ev.Type, ev.Detail)
 	case pool.KindNameRefused:
 		return fmt.Sprintf("%s  %s waits, no free machine name: %s", at, ev.Work, ev.Detail)
-	case pool.KindEnlisted, pool.KindProvisioned, pool.KindFailed, pool.KindDeleted, pool.KindDeleteFailed,
-		pool.KindRetire, pool.KindKept, pool.KindVanished, pool.KindRemoved, pool.KindLost, pool.KindReconnect, pool.KindOffline, pool.KindAbandoned:
-		return fmt.Sprintf("%s  %s %s: %s", at, ev.Machine, ev.Kind, ev.Detail)
 	case pool.KindPoolFull:
 		return fmt.Sprintf("%s  %s waits, the pool is full: %s", at, ev.Work, ev.Detail)
 	case pool.KindNoType:
@@ -153,6 +148,9 @@ func describeEvent(ev state.Event, dryRun bool) string {
 		return fmt.Sprintf("%s  %s waits, its config is broken: %s", at, ev.Work, ev.Detail)
 	case pool.KindStart:
 		return fmt.Sprintf("%s  started: %s", at, ev.Detail)
+	}
+	if ev.Machine != "" {
+		return fmt.Sprintf("%s  %s %s: %s", at, ev.Machine, ev.Kind, ev.Detail)
 	}
 	return fmt.Sprintf("%s  %s: %s", at, ev.Kind, ev.Detail)
 }

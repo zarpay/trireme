@@ -7,8 +7,6 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"os"
-	"os/user"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -19,7 +17,6 @@ import (
 	"github.com/zarpay/trireme/internal/config"
 	"github.com/zarpay/trireme/internal/provider"
 	"github.com/zarpay/trireme/internal/provider/boat"
-	"github.com/zarpay/trireme/internal/state"
 )
 
 func catalogCmd(d deps) *cobra.Command {
@@ -43,7 +40,7 @@ func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
 	failed := func(err error) error {
 		return fmt.Errorf("catalog refresh failed: %w (%s)", err, lastGood(path))
 	}
-	providers, err := configuredProviders(d, provider.Owner{}, io.Discard)
+	providers, err := openProviders(d, provider.Owner{}, io.Discard)
 	if err != nil {
 		return failed(err)
 	}
@@ -61,47 +58,16 @@ func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
 	return w.Flush()
 }
 
-// currentOwner is this Trireme: the user it runs as, its host, and the
-// instance id kept beside its records.
-func currentOwner() (provider.Owner, error) {
-	u, err := user.Current()
-	if err != nil {
-		return provider.Owner{}, fmt.Errorf("reading the current user: %w", err)
-	}
-	host, err := os.Hostname()
-	if err != nil {
-		return provider.Owner{}, fmt.Errorf("reading the host name: %w", err)
-	}
-	id, err := state.InstanceID(config.StatePath("instance-id"), machineID())
-	if err != nil {
-		return provider.Owner{}, err
-	}
-	return provider.Owner{User: u.Username, Host: host, Instance: id}, nil
-}
-
-// machineID is systemd's id of this host. A box made from an image gets its
-// own unless the image kept it. Without one, Trireme cannot tell a copy of
-// its state folder, and skips that check.
-func machineID() string {
-	data, err := os.ReadFile("/etc/machine-id")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
-// providerKinds opens each provider Trireme knows, by its name in
-// [providers.<name>].
 var providerKinds = map[string]func(config.Account, provider.Setup) (provider.Provider, error){
 	"boat": boat.Open,
 }
 
-func configuredProviders(d deps, o provider.Owner, log io.Writer) ([]provider.Provider, error) {
+func openProviders(d deps, owner provider.Owner, log io.Writer) ([]provider.Provider, error) {
 	cfg, err := config.Default().Resolve("")
 	if err != nil {
 		return nil, err
 	}
-	setup := provider.Setup{Client: d.client, Owner: o, Log: log}
+	setup := provider.Setup{Client: d.client, Owner: owner, Log: log}
 	accounts := cfg.Accounts()
 	providers := make([]provider.Provider, 0, len(accounts))
 	for _, name := range slices.Sorted(maps.Keys(accounts)) {

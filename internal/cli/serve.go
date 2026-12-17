@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"os/user"
 	"sync"
 	"time"
 
@@ -27,7 +29,10 @@ func serveCmd(d deps) *cobra.Command {
 			if every <= 0 {
 				return fmt.Errorf("--every is %s, it must be more than 0", every)
 			}
-			return serve(cmd.Context(), d, every, dryRun, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			var mu sync.Mutex
+			out := lockedWriter{w: cmd.OutOrStdout(), mu: &mu}
+			errOut := lockedWriter{w: cmd.ErrOrStderr(), mu: &mu}
+			return serve(cmd.Context(), d, every, dryRun, out, errOut)
 		},
 	}
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Plan and record decisions, but launch nothing")
@@ -41,59 +46,57 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 		return err
 	}
 	defer unlock()
-	o, err := currentOwner()
+	owner, err := currentOwner()
 	if err != nil {
 		return err
 	}
-	var mu sync.Mutex
-	print := func(w io.Writer, format string, args ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		fmt.Fprintf(w, format, args...)
-	}
-	providers, err := configuredProviders(d, o, lockedWriter{w: errOut, mu: &mu})
+	providers, err := openProviders(d, owner, errOut)
 	if err != nil {
 		return err
 	}
-	defer closeAll(providers)
+	defer func() {
+		for _, p := range providers {
+			if c, ok := p.(io.Closer); ok {
+				c.Close()
+			}
+		}
+	}()
 	store, err := state.Open(config.StatePath("trireme.db"))
 	if err != nil {
 		return err
 	}
 	defer store.Close()
 
-	opts := pool.Options{
+	engine := pool.New(pool.Options{
+		Jobs:        takt.New(d.takt),
 		Providers:   providers,
 		Store:       store,
 		Now:         d.now,
 		Config:      config.Default(),
 		CatalogPath: config.CachePath("catalog.json"),
 		DryRun:      dryRun,
-		Owner:       o,
-		Notify:      func(ev state.Event) { print(out, "%s\n", describeEvent(ev, dryRun)) },
-	}
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
-	opts.Jobs = takt.New(d.takt)
-	engine := pool.New(opts)
+		Owner:       owner,
+		Notify:      func(ev state.Event) { fmt.Fprintln(out, describeEvent(ev, dryRun)) },
+	})
 	defer engine.Wait()
 	mode := "launching machines"
 	if dryRun {
 		mode = "dry run"
 	}
-	started := mode
-	if err := engine.Start(ctx, started); err != nil {
+	if err := engine.Start(ctx, mode); err != nil {
 		return err
 	}
-	print(out, "Trireme: %s, a pass every %s\n", started, every)
+	fmt.Fprintf(out, "Trireme: %s, a pass every %s\n", mode, every)
 
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
 	for {
 		res, err := engine.Pass(ctx)
 		if err != nil && ctx.Err() == nil {
-			print(errOut, "pass failed: %v\n", err)
+			fmt.Fprintf(errOut, "pass failed: %v\n", err)
 		}
 		for _, ev := range res.Recorded {
-			print(out, "%s\n", describeEvent(ev, dryRun))
+			fmt.Fprintln(out, describeEvent(ev, dryRun))
 		}
 		select {
 		case <-ctx.Done():
@@ -103,14 +106,20 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 	}
 }
 
-// closeAll stops what providers keep running, such as forwards, so that
-// nothing outlives serve.
-func closeAll(providers []provider.Provider) {
-	for _, p := range providers {
-		if c, ok := p.(io.Closer); ok {
-			c.Close()
-		}
+func currentOwner() (provider.Owner, error) {
+	u, err := user.Current()
+	if err != nil {
+		return provider.Owner{}, fmt.Errorf("reading the current user: %w", err)
 	}
+	host, err := os.Hostname()
+	if err != nil {
+		return provider.Owner{}, fmt.Errorf("reading the host name: %w", err)
+	}
+	id, err := state.InstanceID(config.StatePath("instance-id"))
+	if err != nil {
+		return provider.Owner{}, err
+	}
+	return provider.Owner{User: u.Username, Host: host, Instance: id}, nil
 }
 
 type lockedWriter struct {

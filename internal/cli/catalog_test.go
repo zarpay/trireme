@@ -4,25 +4,28 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
-	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/zarpay/trireme/internal/catalog"
 	"github.com/zarpay/trireme/internal/cli"
+	"github.com/zarpay/trireme/internal/provider"
 )
 
 //go:embed testdata/machines.md
 var machinesPage string
 
-const limitsJSON = `{
+const (
+	limitsJSON = `{
   "ok": true,
   "overagePrices": {"vmHourDollars": 0.036},
   "machineTypes": [
@@ -32,20 +35,20 @@ const limitsJSON = `{
     {"type": "xlarge", "available": false, "reason": "needs the $100/month plan or higher"}
   ]
 }`
+	boatSignIn   = `{"api_url":"https://ascii.dev","token":"boat_user","org":null}`
+	staleCatalog = `{"refreshed_at": "2026-12-15T12:00:00Z", "providers": {}}`
+)
 
-type machineType struct {
-	Name      string  `json:"name"`
-	VCPU      int     `json:"vcpu"`
-	MemoryMB  int     `json:"memory_mb"`
-	HourlyUSD float64 `json:"hourly_usd"`
-	Available bool    `json:"available"`
-	Reason    string  `json:"reason"`
-}
-
-type catalogFile struct {
-	RefreshedAt time.Time                `json:"refreshed_at"`
-	Providers   map[string][]machineType `json:"providers"`
-}
+var (
+	traits    = []string{"linux", "amd64"}
+	noon      = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	boatTypes = []provider.MachineType{
+		{Name: "small", VCPU: 2, MemoryMB: 3891, HourlyUSD: 0.018, Traits: traits, Available: true},
+		{Name: "default", VCPU: 4, MemoryMB: 7782, HourlyUSD: 0.036, Traits: traits, Available: true},
+		{Name: "large", VCPU: 8, MemoryMB: 15564, HourlyUSD: 0.072, Traits: traits, Available: true},
+		{Name: "xlarge", VCPU: 16, MemoryMB: 31129, HourlyUSD: 0.2, Traits: traits, Available: false, Reason: "needs the $100/month plan or higher"},
+	}
+)
 
 type fakeBoat struct {
 	limitsStatus int
@@ -60,7 +63,7 @@ func (f *fakeBoat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 	switch r.Host + r.URL.Path {
 	case "boat.dev/api/v1/limits":
-		if r.Header.Get("Authorization") != "Bearer boat_user" && r.Header.Get("Authorization") != "Bearer boat_env" {
+		if auth := r.Header.Get("Authorization"); auth != "Bearer boat_user" && auth != "Bearer boat_env" {
 			http.Error(w, `{"ok":false,"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
@@ -76,44 +79,6 @@ func (f *fakeBoat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *fakeBoat) saw(method, path string) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.ContainsFunc(f.requests, func(r *http.Request) bool { return r.Method == method && r.URL.Path == path })
-}
-
-type env struct {
-	config string
-	cache  string
-	boat   *fakeBoat
-	client *http.Client
-}
-
-func setup(t *testing.T, config string) *env {
-	t.Helper()
-	dir := t.TempDir()
-	e := &env{
-		config: filepath.Join(dir, "config"),
-		cache:  filepath.Join(dir, "cache"),
-		boat:   &fakeBoat{page: machinesPage},
-	}
-	t.Setenv("XDG_CONFIG_HOME", e.config)
-	t.Setenv("XDG_CACHE_HOME", e.cache)
-	t.Setenv("BOAT_API_KEY", "")
-	if config != "" {
-		writeFile(t, filepath.Join(e.config, "trireme", "config.toml"), config)
-	}
-
-	server := httptest.NewServer(e.boat)
-	t.Cleanup(server.Close)
-	target, err := url.Parse(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.client = &http.Client{Transport: redirect{target: target}}
-	return e
-}
-
 type redirect struct{ target *url.URL }
 
 func (r redirect) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -124,39 +89,52 @@ func (r redirect) RoundTrip(req *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(req)
 }
 
-func (e *env) signIn(t *testing.T) string {
-	t.Helper()
-	path := filepath.Join(e.config, "ascii", "boat", "config.json")
-	writeFile(t, path, `{"api_url":"https://ascii.dev","token":"boat_user","org":null}`)
-	return path
+type env struct {
+	config string
+	boat   *fakeBoat
+	client *http.Client
 }
 
-func (e *env) run(t *testing.T, at time.Time) (string, error) {
+func setup(t *testing.T, config string) *env {
 	t.Helper()
-	cmd := cli.New(e.client, func() time.Time { return at }, nil)
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-	cmd.SetArgs([]string{"catalog", "refresh"})
-	err := cmd.ExecuteContext(context.Background())
-	return out.String(), err
-}
-
-func (e *env) catalogPath() string {
-	return filepath.Join(e.cache, "trireme", "catalog.json")
-}
-
-func (e *env) catalog(t *testing.T) catalogFile {
-	t.Helper()
-	data, err := os.ReadFile(e.catalogPath())
+	dir := t.TempDir()
+	e := &env{config: filepath.Join(dir, "config"), boat: &fakeBoat{page: machinesPage}}
+	t.Setenv("HOME", dir)
+	t.Setenv("PATH", "")
+	t.Setenv("XDG_CONFIG_HOME", e.config)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("BOAT_API_KEY", "")
+	if config != "" {
+		writeFile(t, filepath.Join(e.config, "trireme", "config.toml"), config)
+	}
+	server := httptest.NewServer(e.boat)
+	t.Cleanup(server.Close)
+	target, err := url.Parse(server.URL)
 	if err != nil {
-		t.Fatalf("reading catalogue: %v", err)
+		t.Fatal(err)
 	}
-	var c catalogFile
-	if err := json.Unmarshal(data, &c); err != nil {
-		t.Fatalf("decoding catalogue: %v", err)
-	}
-	return c
+	e.client = &http.Client{Transport: redirect{target: target}}
+	return e
+}
+
+func (e *env) signIn(t *testing.T) {
+	t.Helper()
+	writeFile(t, filepath.Join(e.config, "ascii", "boat", "config.json"), boatSignIn)
+}
+
+func (e *env) exec(ctx context.Context, out io.Writer, runTakt func(context.Context, ...string) ([]byte, error), args ...string) error {
+	cmd := cli.New(e.client, func() time.Time { return noon }, runTakt)
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs(args)
+	return cmd.ExecuteContext(ctx)
+}
+
+func (e *env) run(args ...string) (string, error) {
+	var out bytes.Buffer
+	err := e.exec(context.Background(), &out, fakeTakt, args...)
+	return out.String(), err
 }
 
 func writeFile(t *testing.T, path, content string) {
@@ -169,195 +147,107 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-var noon = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-
-func TestCatalogRefresh_WritesBoatMachineTypes(t *testing.T) {
-	e := setup(t, "[providers.boat]\norg = \"ZAR\"\n")
-	boatConfig := e.signIn(t)
-	before, err := os.ReadFile(boatConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	out, err := e.run(t, noon)
-	if err != nil {
-		t.Fatalf("refresh: %v", err)
-	}
-
-	want := []machineType{
-		{Name: "small", VCPU: 2, MemoryMB: 3891, HourlyUSD: 0.018, Available: true},
-		{Name: "default", VCPU: 4, MemoryMB: 7782, HourlyUSD: 0.036, Available: true},
-		{Name: "large", VCPU: 8, MemoryMB: 15564, HourlyUSD: 0.072, Available: true},
-		{Name: "xlarge", VCPU: 16, MemoryMB: 31129, HourlyUSD: 0.2, Available: false, Reason: "needs the $100/month plan or higher"},
-	}
-	c := e.catalog(t)
-	if !c.RefreshedAt.Equal(noon) {
-		t.Errorf("refreshed_at = %v, want %v", c.RefreshedAt, noon)
-	}
-	got := c.Providers["boat"]
-	if len(got) != len(want) {
-		t.Fatalf("boat types = %+v, want %+v", got, want)
-	}
-	for i := range want {
-		g, w := got[i], want[i]
-		if g.Name != w.Name || g.VCPU != w.VCPU || g.MemoryMB != w.MemoryMB || g.Available != w.Available || g.Reason != w.Reason || !near(g.HourlyUSD, w.HourlyUSD) {
-			t.Errorf("type %d = %+v, want %+v", i, g, w)
-		}
-	}
-	if !strings.Contains(out, "xlarge") || !strings.Contains(out, "not available: needs the $100/month plan") {
-		t.Errorf("output does not list the types:\n%s", out)
-	}
-
-	limits := e.boat.requests[0]
-	if limits.URL.Query().Get("org") != "ZAR" {
-		t.Errorf("limits org = %q, want ZAR", limits.URL.Query().Get("org"))
-	}
-
-	after, err := os.ReadFile(boatConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(before, after) {
-		t.Errorf("Boat config changed:\n%s", after)
-	}
-	entries, err := os.ReadDir(filepath.Dir(boatConfig))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Errorf("Boat config folder has %d entries, want only config.json", len(entries))
-	}
-}
-
-func TestCatalogRefresh_TakesTheOrgFromAVariable(t *testing.T) {
-	e := setup(t, "")
-	e.signIn(t)
-	t.Setenv("TRIREME_PROVIDERS_BOAT_ORG", "ZAR")
-
-	if _, err := e.run(t, noon); err != nil {
-		t.Fatalf("refresh: %v", err)
-	}
-
-	if got := e.boat.requests[0].URL.Query().Get("org"); got != "ZAR" {
-		t.Errorf("limits org = %q, want ZAR", got)
-	}
-}
-
-func TestCatalogRefresh_PrefersBoatAPIKey(t *testing.T) {
-	e := setup(t, "[providers.boat]\n")
-	t.Setenv("BOAT_API_KEY", "boat_env")
-
-	if _, err := e.run(t, noon); err != nil {
-		t.Fatalf("refresh: %v", err)
-	}
-
-	limits := e.boat.requests[0]
-	if got := limits.Header.Get("Authorization"); got != "Bearer boat_env" {
-		t.Errorf("Authorization = %q, want the API key", got)
-	}
-	if limits.URL.Query().Has("org") {
-		t.Errorf("sent org %q without an org setting", limits.URL.Query().Get("org"))
-	}
-	if _, err := os.Stat(filepath.Join(e.config, "ascii")); !os.IsNotExist(err) {
-		t.Errorf("created Boat's config folder: %v", err)
-	}
-}
-
-func TestCatalogRefresh_FailureKeepsLastGoodCatalogue(t *testing.T) {
+func TestCatalogRefresh(t *testing.T) {
 	tests := []struct {
 		name      string
-		breakBoat func(t *testing.T, e *env)
+		config    string
+		env       map[string]string
+		signedOut bool
+		cached    bool
+		boat      func(*fakeBoat)
+		wantOrg   string
+		wantAuth  string
 		wantErr   string
 	}{
+		{name: "org from config", config: "[providers.boat]\norg = \"ZAR\"\n", wantOrg: "ZAR", wantAuth: "Bearer boat_user"},
+		{name: "org from variable", env: map[string]string{"TRIREME_PROVIDERS_BOAT_ORG": "ZAR"}, wantOrg: "ZAR", wantAuth: "Bearer boat_user"},
+		{name: "api key", config: "[providers.boat]\n", env: map[string]string{"BOAT_API_KEY": "boat_env"}, signedOut: true, wantAuth: "Bearer boat_env"},
 		{
-			name:      "limits fail",
-			breakBoat: func(_ *testing.T, e *env) { e.boat.limitsStatus = http.StatusForbidden },
-			wantErr:   "boat: limits: 403 Forbidden: No organization 'ZAR' that you belong to.",
+			name:    "limits fail",
+			config:  "[providers.boat]\n",
+			cached:  true,
+			boat:    func(f *fakeBoat) { f.limitsStatus = http.StatusForbidden },
+			wantErr: "boat: limits: 403 Forbidden: No organization 'ZAR' that you belong to.",
 		},
 		{
-			name:      "sizes page changed",
-			breakBoat: func(_ *testing.T, e *env) { e.boat.page = "# Sizes\n\nNo table here.\n" },
-			wantErr:   "machines.md: no table of sizes",
+			name:    "sizes page changed",
+			config:  "[providers.boat]\n",
+			cached:  true,
+			boat:    func(f *fakeBoat) { f.page = "# Sizes\n\nNo table here.\n" },
+			wantErr: "machines.md: no table of sizes",
 		},
 		{
-			name:      "sizes page lacks a type",
-			breakBoat: func(_ *testing.T, e *env) { e.boat.page = strings.Replace(machinesPage, "| `xlarge`", "| `huge`", 1) },
-			wantErr:   "no size for xlarge",
+			name:    "sizes page lacks a type",
+			config:  "[providers.boat]\n",
+			cached:  true,
+			boat:    func(f *fakeBoat) { f.page = strings.Replace(machinesPage, "| `xlarge`", "| `huge`", 1) },
+			wantErr: "no size for xlarge",
 		},
-		{
-			name: "signed out of Boat",
-			breakBoat: func(t *testing.T, e *env) {
-				if err := os.Remove(filepath.Join(e.config, "ascii", "boat", "config.json")); err != nil {
-					t.Fatal(err)
-				}
-			},
-			wantErr: "boat login",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			e := setup(t, "[providers.boat]\n")
-			e.signIn(t)
-			if _, err := e.run(t, noon); err != nil {
-				t.Fatalf("first refresh: %v", err)
-			}
-			good, err := os.ReadFile(e.catalogPath())
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			tt.breakBoat(t, e)
-			_, err = e.run(t, noon.Add(24*time.Hour))
-
-			if err == nil {
-				t.Fatal("refresh succeeded, want an error")
-			}
-			if !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("error = %q, want it to contain %q", err, tt.wantErr)
-			}
-			if !strings.Contains(err.Error(), "kept the catalogue from 2026-12-16 12:00 UTC") {
-				t.Errorf("error = %q, want it to name the kept catalogue", err)
-			}
-			now, err := os.ReadFile(e.catalogPath())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(good, now) {
-				t.Errorf("catalogue changed after a failed refresh")
-			}
-		})
-	}
-}
-
-func TestCatalogRefresh_FailsWithoutCatalogue(t *testing.T) {
-	tests := []struct {
-		name    string
-		config  string
-		wantErr string
-	}{
+		{name: "signed out", config: "[providers.boat]\n", signedOut: true, cached: true, wantErr: "boat login"},
 		{name: "no config", wantErr: "add a [providers.<name>] section"},
-		{name: "an unknown provider", config: "[providers.boot]\n", wantErr: "Trireme knows no provider boot; it knows boat"},
+		{name: "unknown provider", config: "[providers.boot]\n", wantErr: "Trireme knows no provider boot; it knows boat"},
 		{name: "no providers", config: "# empty\n", wantErr: "no providers"},
 		{name: "unknown setting", config: "[providers.boat]\norganisation = \"ZAR\"\n", wantErr: "unknown settings providers.boat.organisation"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := setup(t, tt.config)
-			e.signIn(t)
-
-			_, err := e.run(t, noon)
-
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("error = %v, want it to contain %q", err, tt.wantErr)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
 			}
-			if !strings.Contains(err.Error(), "there is no catalogue yet") {
-				t.Errorf("error = %q, want it to say there is no catalogue", err)
+			if !tt.signedOut {
+				e.signIn(t)
+			}
+			catalogPath := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "trireme", "catalog.json")
+			if tt.cached {
+				writeFile(t, catalogPath, staleCatalog)
+			}
+			if tt.boat != nil {
+				tt.boat(e.boat)
+			}
+
+			out, err := e.run("catalog", "refresh")
+
+			if tt.wantErr != "" {
+				lastGood := "there is no catalogue yet"
+				if tt.cached {
+					lastGood = "kept the catalogue from 2026-12-15 12:00 UTC"
+				}
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), lastGood) {
+					t.Fatalf("refresh error = %v, want %q and %q", err, tt.wantErr, lastGood)
+				}
+				if tt.cached {
+					data, err := os.ReadFile(catalogPath)
+					if err != nil || string(data) != staleCatalog {
+						t.Errorf("catalogue = %s, %v; want it kept", data, err)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("refresh: %v", err)
+			}
+			c, err := catalog.Load(catalogPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !c.RefreshedAt.Equal(noon) || !reflect.DeepEqual(c.Providers["boat"], boatTypes) {
+				t.Errorf("catalogue = %+v, want boat types %+v at %v", c, boatTypes, noon)
+			}
+			if !strings.Contains(out, "not available: needs the $100/month plan") {
+				t.Errorf("output lacks the types:\n%s", out)
+			}
+			limits := e.boat.requests[0]
+			if q := limits.URL.Query(); q.Has("org") != (tt.wantOrg != "") || q.Get("org") != tt.wantOrg {
+				t.Errorf("limits org = %q, want %q", q.Get("org"), tt.wantOrg)
+			}
+			if got := limits.Header.Get("Authorization"); got != tt.wantAuth {
+				t.Errorf("Authorization = %q, want %q", got, tt.wantAuth)
+			}
+			boatConfig, err := os.ReadFile(filepath.Join(e.config, "ascii", "boat", "config.json"))
+			if tt.signedOut != os.IsNotExist(err) || !tt.signedOut && string(boatConfig) != boatSignIn {
+				t.Errorf("Boat config = %q, %v; want it untouched", boatConfig, err)
 			}
 		})
 	}
-}
-
-func near(a, b float64) bool {
-	d := a - b
-	return d < 1e-9 && d > -1e-9
 }
