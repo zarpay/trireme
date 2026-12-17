@@ -41,10 +41,6 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 		return err
 	}
 	defer unlock()
-	jobs, err := takt.New(ctx, d.takt)
-	if err != nil {
-		return err
-	}
 	o, err := currentOwner()
 	if err != nil {
 		return err
@@ -66,8 +62,7 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 	}
 	defer store.Close()
 
-	engine := pool.New(pool.Options{
-		Jobs:        jobs,
+	opts := pool.Options{
 		Providers:   providers,
 		Store:       store,
 		Now:         d.now,
@@ -76,7 +71,30 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 		DryRun:      dryRun,
 		Owner:       o,
 		Notify:      func(ev state.Event) { print(out, "%s\n", describeEvent(ev, dryRun)) },
-	})
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	// Exiting would leave the machines of an earlier run to the provider's
+	// stop, mid-job, so serve keeps them alive until Takt can be used.
+	jobs, err := takt.New(ctx, d.takt)
+	waiting := pool.New(opts)
+	for said := ""; err != nil; {
+		if err.Error() != said {
+			print(errOut, "takt cannot be used: %v; keeping machines alive and trying again every %s\n", err, every)
+			said = err.Error()
+		}
+		if err := waiting.KeepAlive(ctx); err != nil {
+			print(errOut, "keeping machines alive failed: %v\n", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+		jobs, err = takt.New(ctx, d.takt)
+	}
+	opts.Jobs = jobs
+	engine := pool.New(opts)
 	defer engine.Wait()
 	mode := "launching machines"
 	if dryRun {
@@ -88,8 +106,6 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 	}
 	print(out, "Trireme: %s, a pass every %s\n", started, every)
 
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
 	for {
 		res, err := engine.Pass(ctx)
 		if err != nil && ctx.Err() == nil {

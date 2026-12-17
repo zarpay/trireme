@@ -56,6 +56,9 @@ type Options struct {
 	// JoinTimeout bounds the join of a machine to the job system. Zero
 	// means 5 minutes.
 	JoinTimeout time.Duration
+	// LaunchTimeout bounds a machine's launch and its forward. Zero means
+	// 15 minutes.
+	LaunchTimeout time.Duration
 	// Notify hears of the events that happen between passes, such as a
 	// machine that joined or failed. It may be called from several
 	// goroutines at once.
@@ -90,6 +93,9 @@ func New(opts Options) *Engine {
 	if opts.JoinTimeout == 0 {
 		opts.JoinTimeout = defaultJoinTimeout
 	}
+	if opts.LaunchTimeout == 0 {
+		opts.LaunchTimeout = defaultLaunchTimeout
+	}
 	return &Engine{opts: opts, base: context.Background(), reconnected: map[string]time.Time{}, keptAlive: map[string]time.Time{}}
 }
 
@@ -114,14 +120,14 @@ func (e *Engine) Wait() {
 func (e *Engine) Pass(ctx context.Context) (Result, error) {
 	now := e.opts.Now()
 	res := Result{Pass: state.Pass{At: now, DryRun: e.opts.DryRun, Waiting: []state.Waiting{}}}
+	base, err := e.resolveBase()
+	if !e.opts.DryRun {
+		if err := e.keepAlive(ctx, now); err != nil {
+			return res, err
+		}
+	}
 	if err := e.opts.Jobs.Check(ctx); err != nil {
 		return res, err
-	}
-	// base is the config of work from no project. It holds the settings
-	// of the whole pool, such as machines.min.
-	base, err := e.opts.Config.Resolve("")
-	if err == nil {
-		e.lastGood, e.haveGood = base, true
 	}
 	// Machines bill while they run, so retiring them does not wait for a
 	// config or a catalogue that planning needs.
@@ -265,6 +271,16 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 		return res, err
 	}
 	return res, nil
+}
+
+// resolveBase gives the config of work from no project. It holds the
+// settings of the whole pool, such as machines.min.
+func (e *Engine) resolveBase() (config.Config, error) {
+	base, err := e.opts.Config.Resolve("")
+	if err == nil {
+		e.lastGood, e.haveGood = base, true
+	}
+	return base, err
 }
 
 type configResult struct {

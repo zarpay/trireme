@@ -522,3 +522,96 @@ func TestPass_StopsActingOnAnUnsupportedJobSystem(t *testing.T) {
 		t.Errorf("drained %v, launched %v; want nothing done", w.jobs.drained, w.provider.launched())
 	}
 }
+
+func TestReconcile_NeverCutsAJobThatLandsAfterThePassLooked(t *testing.T) {
+	tests := []struct {
+		name   string
+		breaks func(w *world, name string)
+	}{
+		{"a machine the provider stopped", func(w *world, _ string) {
+			w.provider.unlisted["bx_1"] = true
+			w.provider.stopped["bx_1"] = true
+		}},
+		{"a machine that stays offline", func(w *world, name string) {
+			w.jobs.set(name, func(wk *jobsystem.Worker) { wk.Online, wk.OfflineSince = false, w.time() })
+			w.advance(2 * time.Minute)
+			w.pass()
+			w.advance(2 * time.Minute)
+		}},
+		{"a machine without a record", func(w *world, name string) {
+			if err := w.store.SetMachine(context.Background(), name, state.MachineRetired, "", w.time()); err != nil {
+				w.t.Fatal(err)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newLiveWorld(t, "")
+			name := w.ready()
+			tt.breaks(w, name)
+			w.jobs.afterWorkers = func() { w.jobs.set(name, func(wk *jobsystem.Worker) { wk.RunningJobs = 1 }) }
+			w.pass()
+
+			if len(w.jobs.retired) != 0 || len(w.provider.deleted) != 0 {
+				t.Errorf("retired %v, deleted %v; want the machine that got a job kept", w.jobs.retired, w.provider.deleted)
+			}
+			if len(w.jobs.drained) != 0 {
+				t.Errorf("drained %v, which sends the job back to the queue", w.jobs.drained)
+			}
+		})
+	}
+}
+
+func TestReconcile_KeepsAMachineThatGetsAJobAsItGoes(t *testing.T) {
+	w := newLiveWorld(t, "")
+	name := w.ready()
+	w.provider.unlisted["bx_1"] = true
+	w.provider.stopped["bx_1"] = true
+	w.jobs.landing = 1
+	w.pass()
+
+	if !slices.Equal(w.jobs.drained, []string{name}) || !slices.Equal(w.jobs.undrained, []string{name}) {
+		t.Errorf("drained %v, undrained %v; want its jobs off, then on again", w.jobs.drained, w.jobs.undrained)
+	}
+	if len(w.jobs.retired) != 0 || len(w.provider.deleted) != 0 {
+		t.Errorf("retired %v, deleted %v; want it kept", w.jobs.retired, w.provider.deleted)
+	}
+	if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
+		t.Errorf("machines = %+v, want it ready", ms)
+	}
+}
+
+func TestPass_KeepsMachinesAliveWhileItCannotAct(t *testing.T) {
+	tests := []struct {
+		name   string
+		breaks func(*world)
+	}{
+		{"the job system fails its check", func(w *world) { w.jobs.checkErr = errors.New("takt reached no coordinator") }},
+		{"the provider's listing fails", func(w *world) { w.provider.listErr = errors.New("boat is down") }},
+		{"no config ever resolved", func(w *world) {
+			w.write("config.toml", "[providers.boat]\nprovision = \"{{nope}}\"\n")
+			w.restart()
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newLiveWorld(t, "")
+			w.ready()
+			w.jobs.set("trireme-hans-r1", func(wk *jobsystem.Worker) { wk.RunningJobs = 1 })
+			tt.breaks(w)
+			before := len(w.provider.kept())
+			for range 36 {
+				w.advance(5 * time.Minute)
+				_, _ = w.engine.Pass(context.Background())
+			}
+
+			got := w.provider.kept()[before:]
+			if len(got) != 36 || got[35] != "bx_1 2h0m0s" {
+				t.Errorf("kept alive %v over 3 hours, want bx_1 every 5 minutes", got)
+			}
+			if len(w.provider.deleted) != 0 {
+				t.Errorf("deleted %v", w.provider.deleted)
+			}
+		})
+	}
+}

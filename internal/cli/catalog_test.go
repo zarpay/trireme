@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,11 +50,14 @@ type catalogFile struct {
 type fakeBoat struct {
 	limitsStatus int
 	page         string
+	mu           sync.Mutex
 	requests     []*http.Request
 }
 
 func (f *fakeBoat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
 	f.requests = append(f.requests, r)
+	f.mu.Unlock()
 	switch r.Host + r.URL.Path {
 	case "boat.dev/api/v1/limits":
 		if r.Header.Get("Authorization") != "Bearer boat_user" && r.Header.Get("Authorization") != "Bearer boat_env" {
@@ -69,6 +74,12 @@ func (f *fakeBoat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (f *fakeBoat) saw(method, path string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.ContainsFunc(f.requests, func(r *http.Request) bool { return r.Method == method && r.URL.Path == path })
 }
 
 type env struct {

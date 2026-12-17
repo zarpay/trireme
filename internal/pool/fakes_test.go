@@ -175,10 +175,13 @@ type fakeProvider struct {
 	failScript string
 	// hangScript makes a script that contains it run until its context
 	// ends, as a script stuck on the network does.
-	hangScript     string
-	ran            []string
-	launches       []provider.Spec
-	connectErr     error
+	hangScript string
+	ran        []string
+	launches   []provider.Spec
+	connectErr error
+	// hangConnect makes Connect wait until its context ends, as a probe
+	// over an ssh that hangs does.
+	hangConnect    bool
 	connected      []string
 	disconnected   []string
 	deleted        []string
@@ -190,6 +193,7 @@ type fakeProvider struct {
 	// TTL.
 	stopped  map[string]bool
 	aliveErr error
+	listErr  error
 	// keptAlive holds each KeepAlive as "id ttl".
 	keptAlive    []string
 	keepAliveErr error
@@ -232,6 +236,9 @@ func (f *fakeProvider) Launch(ctx context.Context, spec provider.Spec) (provider
 func (f *fakeProvider) List(_ context.Context, labels map[string]string) ([]provider.Machine, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	out := []provider.Machine{}
 	for _, m := range f.machines {
 		match := !f.unlisted[m.ID]
@@ -322,13 +329,19 @@ func (f *fakeProvider) scripts() []string {
 	return slices.Clone(f.ran)
 }
 
-func (f *fakeProvider) Connect(_ context.Context, m provider.Machine, port int) error {
+func (f *fakeProvider) Connect(ctx context.Context, m provider.Machine, port int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if port != 7743 {
 		return errors.New("wrong port")
 	}
 	f.connected = append(f.connected, m.Name)
+	if f.hangConnect {
+		f.mu.Unlock()
+		<-ctx.Done()
+		f.mu.Lock()
+		return ctx.Err()
+	}
 	return f.connectErr
 }
 

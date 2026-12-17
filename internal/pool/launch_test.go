@@ -355,3 +355,38 @@ func TestLaunch_KeepsWithinMachinesMax(t *testing.T) {
 		t.Errorf("launches = %d, want 1", got)
 	}
 }
+
+func TestLaunch_AForwardThatHangsFailsAtTheLaunchDeadline(t *testing.T) {
+	w := newLiveWorld(t, "")
+	w.launchTimeout = 50 * time.Millisecond
+	w.restart()
+	w.provider.hangConnect = true
+	w.wait("job", 1, 2048)
+	done := make(chan struct{})
+	go func() {
+		w.settle()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the launch still waits on its forward")
+	}
+
+	if !slices.Equal(w.provider.deleted, []string{"bx_1"}) {
+		t.Errorf("deleted = %v, want the machine whose forward hung", w.provider.deleted)
+	}
+	found := false
+	for _, ev := range w.decisions() {
+		if ev.Kind == pool.KindFailed && strings.Contains(ev.Detail, "connect of trireme-hans-r1 failed: the launch did not finish within 50ms") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no connect failure among %v", w.decisions())
+	}
+	w.advance(10 * time.Second)
+	if got := w.pass().Pass.Waiting[0].Outcome; !strings.HasPrefix(got, "waits: boat small failed") {
+		t.Errorf("outcome = %q, want a backoff", got)
+	}
+}

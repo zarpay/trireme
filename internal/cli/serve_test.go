@@ -2,15 +2,18 @@ package cli_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zarpay/trireme/internal/cli"
 	"github.com/zarpay/trireme/internal/config"
+	"github.com/zarpay/trireme/internal/jobsystem/takt"
 	"github.com/zarpay/trireme/internal/state"
 )
 
@@ -33,12 +36,12 @@ func fakeTakt(version string) func(context.Context, ...string) ([]byte, error) {
 
 func (e *env) runWith(t *testing.T, ctx context.Context, version string, args ...string) (string, error) {
 	t.Helper()
-	return e.runTo(t, ctx, &bytes.Buffer{}, version, args...)
+	return e.runTo(t, ctx, &bytes.Buffer{}, fakeTakt(version), args...)
 }
 
-func (e *env) runTo(t *testing.T, ctx context.Context, out output, version string, args ...string) (string, error) {
+func (e *env) runTo(t *testing.T, ctx context.Context, out output, runTakt takt.Runner, args ...string) (string, error) {
 	t.Helper()
-	cmd := cli.New(e.client, func() time.Time { return noon }, fakeTakt(version))
+	cmd := cli.New(e.client, func() time.Time { return noon }, runTakt)
 	cmd.SetOut(out)
 	cmd.SetErr(out)
 	cmd.SetArgs(args)
@@ -51,15 +54,17 @@ type output interface {
 	String() string
 }
 
-// stopAfterPass ends serve once it has printed its first decision.
+// stopAfterPass ends serve once it has printed text, by default its first
+// decision.
 type stopAfterPass struct {
 	bytes.Buffer
 	cancel context.CancelFunc
+	text   string
 }
 
 func (s *stopAfterPass) Write(p []byte) (int, error) {
 	n, err := s.Buffer.Write(p)
-	if strings.Contains(s.String(), "would launch") {
+	if strings.Contains(s.String(), cmp.Or(s.text, "would launch")) {
 		s.cancel()
 	}
 	return n, err
@@ -82,7 +87,7 @@ func TestMachines_ListsThePool(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if out, err := e.runTo(t, ctx, &stopAfterPass{cancel: cancel}, "0.2.0", "serve", "--dry-run", "--every", "1h"); err != nil {
+	if out, err := e.runTo(t, ctx, &stopAfterPass{cancel: cancel}, fakeTakt("0.2.0"), "serve", "--dry-run", "--every", "1h"); err != nil {
 		t.Fatalf("serve: %v\n%s", err, out)
 	}
 	out, err = e.runWith(t, context.Background(), "0.2.0", "machines")
@@ -91,11 +96,43 @@ func TestMachines_ListsThePool(t *testing.T) {
 	}
 }
 
-func TestServe_RefusesAnUntestedTakt(t *testing.T) {
+func TestServe_KeepsMachinesAliveUntilTaktCanBeUsed(t *testing.T) {
 	e := setupServe(t)
-	_, err := e.runWith(t, context.Background(), "9.9.9", "serve", "--dry-run")
-	if err == nil || !strings.Contains(err.Error(), "tested with takt 0.1.6, 0.2.0") {
-		t.Errorf("error = %v", err)
+	store, err := state.Open(config.StatePath("trireme.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.AddMachine(context.Background(), state.Machine{Name: "trireme-you-left", Provider: "boat", Type: "small", ProviderID: "bx_left", State: state.MachineReady, CreatedAt: noon, UpdatedAt: noon})
+	store.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Takt becomes usable on the third look, so serve waits two rounds.
+	looks, keptWhileWaiting := 0, false
+	runTakt := func(ctx context.Context, args ...string) ([]byte, error) {
+		version := "9.9.9"
+		if strings.Join(args, " ") == "version --json" {
+			if looks++; looks >= 3 {
+				version = "0.2.0"
+			}
+			if looks == 3 {
+				keptWhileWaiting = e.boat.saw(http.MethodPatch, "/api/v1/sandboxes/bx_left")
+			}
+		}
+		return fakeTakt(version)(ctx, args...)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out := &stopAfterPass{cancel: cancel, text: "Trireme: launching machines"}
+	if _, err := e.runTo(t, ctx, out, runTakt, "serve", "--every", "10ms"); err != nil {
+		t.Fatalf("serve: %v\n%s", err, out)
+	}
+	if !strings.Contains(out.String(), "tested with takt 0.1.6, 0.2.0") || !strings.Contains(out.String(), "Trireme: launching machines") {
+		t.Errorf("serve did not say why it waits, or did not start once Takt could be used:\n%s", out)
+	}
+	if !keptWhileWaiting {
+		t.Errorf("no keep-alive for bx_left while Takt could not be used")
 	}
 }
 
@@ -126,7 +163,7 @@ func TestStatus_ShowsWhatServeDecided(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	served := &stopAfterPass{cancel: cancel}
-	out, err = e.runTo(t, ctx, served, "0.2.0", "serve", "--dry-run", "--every", "1h")
+	out, err = e.runTo(t, ctx, served, fakeTakt("0.2.0"), "serve", "--dry-run", "--every", "1h")
 	if err != nil {
 		t.Fatalf("serve: %v\n%s", err, out)
 	}

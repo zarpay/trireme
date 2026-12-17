@@ -96,7 +96,8 @@ type Provider interface {
 	Delete(ctx context.Context, m Machine) error
 	Run(ctx context.Context, m Machine, script string) ([]byte, error)
 	// Connect lets the machine reach the coordinator's port on this host,
-	// and keeps that link up until ctx ends or Disconnect.
+	// and keeps that link up until Disconnect. ctx bounds only the wait for
+	// the machine to reach the port.
 	Connect(ctx context.Context, m Machine, port int) error
 	Disconnect(m Machine)
 }

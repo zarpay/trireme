@@ -38,8 +38,9 @@ type world struct {
 	engine   *pool.Engine
 	rands    int
 	// env is the environment Trireme runs in.
-	env         []string
-	joinTimeout time.Duration
+	env           []string
+	joinTimeout   time.Duration
+	launchTimeout time.Duration
 }
 
 // newWorld plans in a dry run.
@@ -97,10 +98,11 @@ func (w *world) restart() {
 			User:   w.path("config.toml"),
 			Env:    func() []string { return w.env },
 		},
-		CatalogPath: w.path("catalog.json"),
-		DryRun:      w.dryRun,
-		JoinTimeout: w.joinTimeout,
-		Owner:       me,
+		CatalogPath:   w.path("catalog.json"),
+		DryRun:        w.dryRun,
+		JoinTimeout:   w.joinTimeout,
+		LaunchTimeout: w.launchTimeout,
+		Owner:         me,
 		Rand: func() string {
 			w.rands++
 			return fmt.Sprintf("r%d", w.rands)

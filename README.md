@@ -153,7 +153,7 @@ Try Trireme first without launching anything:
 trireme serve --dry-run
 ```
 
-This reads Takt's waiting work every 5 seconds. Work that Takt says waits only for room, or that has waited 10 seconds, needs a new machine. For that work, Trireme picks the cheapest machine type that fits it and records what it would launch. It launches nothing. `serve` needs a tested version of Takt (0.1.6 or 0.2.0, with a 0.1.2 or 0.2.0 coordinator) and says so if yours differs.
+This reads Takt's waiting work every 5 seconds. Work that Takt says waits only for room, or that has waited 10 seconds, needs a new machine. For that work, Trireme picks the cheapest machine type that fits it and records what it would launch. It launches nothing. `serve` needs a tested version of Takt (0.1.6 or 0.2.0, with a 0.1.2 or 0.2.0 coordinator) and a running coordinator. If it has neither, it says why, and tries again on every pass.
 
 ```sh
 trireme serve
@@ -161,18 +161,18 @@ trireme serve
 
 Without `--dry-run`, Trireme launches the machine. It starts it from the configured image and labels it with `trireme.user`, `trireme.host` and `trireme.instance`. If Boat's answer lacks the labels, Trireme deletes the machine at once. It runs `boat forward --reverse` for the machine, so the machine reaches the coordinator on port 7743 with no tailnet and no open port, and starts the forward again when it exits or when the machine stops reaching the coordinator through it. It runs the provisioning script, if there is one. Then it runs Takt's join line on the machine, and the waiting work runs there. While a machine launches and joins, Trireme counts it for the work it was launched for, so the work gets one machine, not one per pass.
 
-If a launch, the provisioning or a join fails, Trireme takes the machine out of Takt and deletes it at once. A machine that Takt already gave a job stays. The launch gets 15 minutes and the join 5 minutes; a stage that takes longer fails. It then waits before it tries that provider and type again: 1 minute after the first failure, then 2, 4 and so on, up to 30 minutes. A machine that joins resets the wait. The wait is for each provider, type and config, so one project's broken script does not hold another project's work.
+If a launch, the provisioning or a join fails, Trireme takes the machine out of Takt and deletes it at once. A machine that Takt already gave a job stays. The launch, until the machine reaches the coordinator through its forward, gets 15 minutes, and the join 5 minutes; a stage that takes longer fails. It then waits before it tries that provider and type again: 1 minute after the first failure, then 2, 4 and so on, up to 30 minutes. A machine that joins resets the wait. The wait is for each provider, type and config, so one project's broken script does not hold another project's work.
 
-A machine is idle when it runs no job. Its idle time starts when its last job ended, from Takt's recent jobs or from what Trireme saw itself, whichever is later. When it reaches `machines.retire_idle_after`, Trireme reads the machine in Takt again, turns jobs off for it, removes it from Takt and deletes it at Boat. It never retires a machine that runs a job. If Takt gave the machine a job just before jobs went off, Takt puts that job back in the queue; Trireme then turns jobs on again and keeps the machine.
+A machine is idle when it runs no job. Its idle time starts when its last job ended, from Takt's recent jobs or from what Trireme saw itself, whichever is later. When it reaches `machines.retire_idle_after`, Trireme reads the machine in Takt again, turns jobs off for it, removes it from Takt and deletes it at Boat. It does the same before it removes a machine for any other reason below, and never removes a machine that runs a job. If Takt gave the machine a job just before jobs went off, Takt puts that job back in the queue; Trireme then turns jobs on again and keeps the machine.
 
 On every pass, Trireme compares its records with Boat and with Takt:
 
-- A machine that Boat's list misses is looked up by its id. If Boat says it is gone or stopped, Trireme deletes what is left of it and drops it from the records, but not while it runs a job in Takt.
+- A machine that Boat's list misses is looked up by its id. If Boat says it is gone or stopped, Trireme deletes what is left of it and drops it from the records.
 - A machine removed from Takt with `takt remove` cannot join again, so Trireme deletes it at Boat.
-- A machine with Trireme's labels but no record, for example after the records were lost, is retired once it runs no job. Trireme does not know how it was set up, and a new machine for waiting work takes about a minute.
+- A machine with Trireme's labels but no record, for example after the records were lost, is retired. Trireme does not know how it was set up, and a new machine for waiting work takes about a minute.
 - A machine that is offline in Takt for 2 minutes gets its forward started again. If it is still offline 2 minutes later, Trireme retires it.
 
-Boat stops a machine at its TTL. Trireme launches each machine with a TTL of a day. Every 5 minutes it moves the TTL of each machine in the pool to 2 hours from now, or twice `machines.retire_idle_after` if that is longer. So Boat does not stop a machine while Trireme runs, and stops it within hours if Trireme dies.
+Boat stops a machine at its TTL. Trireme launches each machine with a TTL of a day. Every 5 minutes it moves the TTL of each machine in the pool to 2 hours from now, or twice `machines.retire_idle_after` if that is longer. It does this first in every pass, and also while Takt or its coordinator cannot be used, your config is broken or Boat's list fails; then it uses the machine's id from its records. So Boat does not stop a machine while Trireme runs, and stops it within hours if Trireme dies.
 
 Trireme acts only on machines with its own `trireme.user`, `trireme.host` and `trireme.instance` labels. The instance id is random, made on the first `serve`, and kept in `~/.local/state/trireme/instance-id`. It tells apart two Triremes with the same user and host name, such as devboxes made from one snapshot. Keep the file: machines with an older id are no longer Trireme's, and you delete them by hand. Do not copy `~/.local/state/trireme` into an image that other machines start from.
 
@@ -180,7 +180,7 @@ When it starts again, Trireme connects its ready machines again. A ready machine
 
 Only one `trireme serve` runs on the same records. A second one, also with `--dry-run`, stops and names the first one's pid.
 
-If your config breaks or the catalogue is missing, Trireme launches nothing, but still retires idle machines with the last config that worked. If Takt changes to a version Trireme is not tested with while it runs, Trireme does nothing until that changes.
+If your config breaks or the catalogue is missing, Trireme launches nothing, but still retires idle machines with the last config that worked. If Takt changes to a version Trireme is not tested with, or its coordinator stops, Trireme only keeps its machines alive until that changes.
 
 Run it as a systemd user service, so it starts again after a crash or a reboot:
 

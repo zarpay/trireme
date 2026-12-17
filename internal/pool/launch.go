@@ -31,8 +31,11 @@ const (
 
 	// Takt's join line and its wait for the worker take under a minute.
 	defaultJoinTimeout = 5 * time.Minute
-	// A provider gets a machine ready in a few minutes.
-	launchTimeout = 15 * time.Minute
+	// A provider gets a machine ready, and its forward up, in a few
+	// minutes.
+	defaultLaunchTimeout = 15 * time.Minute
+	// The machine reaches a forward within about 30 seconds.
+	connectTimeout = 2 * time.Minute
 
 	cleanupTimeout   = 2 * time.Minute
 	retryDeleteAfter = time.Minute
@@ -182,10 +185,8 @@ func (l *launcher) taken(ctx context.Context, p provider.Provider, name string) 
 	if ours {
 		return "", nil
 	}
-	for _, w := range l.workers {
-		if w.Name == name {
-			return "is a worker in the job system already", nil
-		}
+	if slices.ContainsFunc(l.workers, func(w jobsystem.Worker) bool { return w.Name == name }) {
+		return "is a worker in the job system already", nil
 	}
 	exists, err := p.HasName(ctx, name)
 	if err != nil {
@@ -233,21 +234,22 @@ func (e *Engine) launch(rec state.Machine, machine config.Machine, provisionTime
 		return
 	}
 	started := e.opts.Now()
-	launchCtx, cancel := context.WithTimeout(ctx, launchTimeout)
-	m, err := p.Launch(launchCtx, provider.Spec{Type: rec.Type, Name: rec.Name, Image: machine.Image, Labels: e.labels()})
-	cancel()
+	launchCtx, cancel := context.WithTimeout(ctx, e.opts.LaunchTimeout)
+	defer cancel()
+	m, err := p.Launch(launchCtx, provider.Spec{Type: rec.Type, Name: rec.Name, Image: machine.Image, Labels: e.opts.Owner.Labels()})
 	if err != nil {
-		e.fail(rec, m, "launch", err)
+		e.fail(rec, m, "launch", e.overran(launchCtx, err))
 		return
 	}
 	if err := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineProvisioning, m.ID, e.opts.Now()); err != nil {
 		e.fail(rec, m, "launch", err)
 		return
 	}
-	if err := p.Connect(ctx, m, e.opts.Jobs.CoordinatorPort()); err != nil {
-		e.fail(rec, m, "connect", err)
+	if err := p.Connect(launchCtx, m, e.opts.Jobs.CoordinatorPort()); err != nil {
+		e.fail(rec, m, "connect", e.overran(launchCtx, err))
 		return
 	}
+	cancel()
 	if err := e.provision(ctx, p, m, rec, machine.Provision, provisionTimeout); err != nil {
 		e.fail(rec, m, "provision", err)
 		return
@@ -270,6 +272,14 @@ func (e *Engine) launch(rec state.Machine, machine config.Machine, provisionTime
 		At: now, Kind: KindEnlisted, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config,
 		Detail: fmt.Sprintf("%s (%s) joined the job system %s after its launch", rec.Name, m.ID, now.Sub(started).Round(time.Second)),
 	})
+}
+
+// overran names the launch deadline when it ended the launch.
+func (e *Engine) overran(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("the launch did not finish within %s: %w", e.opts.LaunchTimeout, err)
+	}
+	return err
 }
 
 func (e *Engine) enlist(ctx context.Context, name string, shell jobsystem.Shell) error {
@@ -319,73 +329,42 @@ func (e *Engine) fail(rec state.Machine, m provider.Machine, stage string, cause
 		At: e.opts.Now(), Kind: KindFailed, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config,
 		Detail: fmt.Sprintf("%s of %s failed: %v", stage, rec.Name, cause),
 	})
-	// The worker may have joined before the enlist failed, as when Trireme
-	// stops while it waits, and the job system may have given it a job.
-	if stage == "enlist" {
-		if busy, err := e.holdsJob(ctx, rec.Name); busy {
-			e.keepReady(ctx, rec, fmt.Sprintf("%s runs a job, so it stays", rec.Name), err)
-			return
-		}
-	}
-	e.discard(ctx, rec, m)
+	e.discard(ctx, rec, m, state.Event{})
 }
 
-// holdsJob says whether the job system runs a job on the worker name. A
-// worker it cannot read counts as busy. A worker without a job has its
-// jobs turned off, so that none lands before it goes; a worker that got
-// one anyway has its jobs turned on again.
-func (e *Engine) holdsJob(ctx context.Context, name string) (bool, error) {
-	workers, err := e.opts.Jobs.Workers(ctx)
-	if err != nil {
-		return true, fmt.Errorf("reading workers: %w", err)
-	}
-	i := slices.IndexFunc(workers, func(w jobsystem.Worker) bool { return w.Name == name })
-	if i < 0 {
-		return false, nil
-	}
-	running := workers[i].RunningJobs
-	if running == 0 {
-		if running, err = e.opts.Jobs.Drain(ctx, name); err != nil {
-			running = 1
-		}
-	}
-	if running == 0 {
-		return false, nil
-	}
-	if undrainErr := e.opts.Jobs.Undrain(ctx, name); undrainErr != nil {
-		err = errors.Join(err, fmt.Errorf("turning its jobs on again: %w", undrainErr))
-	}
-	return true, err
-}
-
-// keepReady records a machine as ready and busy now.
-func (e *Engine) keepReady(ctx context.Context, rec state.Machine, detail string, cause error) {
-	now := e.opts.Now()
-	ev := state.Event{At: now, Kind: KindKept, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config, Detail: detail}
-	if cause != nil {
-		ev.Detail += fmt.Sprintf(" (%v)", cause)
-	}
-	if err := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineReady, "", now); err != nil {
-		ev.Detail += fmt.Sprintf("; recording that failed: %v", err)
-	}
-	if err := e.opts.Store.SetBusy(ctx, rec.Name, now); err != nil {
-		ev.Detail += fmt.Sprintf("; recording that failed: %v", err)
-	}
-	e.report(ctx, ev)
-}
-
-// discard takes a machine out of the job system and deletes it. A machine
+// discard takes a machine out of the job system and deletes it, and
+// records why once it goes. It is the one path that removes a worker, so
+// that none cuts off a job: a worker that runs one, or gets one as its jobs
+// are turned off, keeps its machine, and discard returns false. A machine
 // it cannot delete stays failed, and a later pass tries again.
-func (e *Engine) discard(ctx context.Context, rec state.Machine, m provider.Machine) {
+func (e *Engine) discard(ctx context.Context, rec state.Machine, m provider.Machine, why state.Event) bool {
 	ev := state.Event{Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config}
 	p, err := e.provider(rec.Provider)
 	if err != nil {
 		e.deleteFailed(ctx, ev, rec, err)
-		return
+		return true
 	}
-	if err := e.retire(ctx, rec.Name); err != nil {
+	w, enlisted, err := e.worker(ctx, rec.Name)
+	if err != nil {
 		e.deleteFailed(ctx, ev, rec, err)
-		return
+		return true
+	}
+	if enlisted {
+		var cancel context.CancelFunc
+		var kept bool
+		ctx, cancel, kept = e.turnOff(ctx, rec, w)
+		defer cancel()
+		if kept {
+			return false
+		}
+		if err := e.opts.Jobs.Retire(ctx, rec.Name); err != nil {
+			e.deleteFailed(ctx, ev, rec, fmt.Errorf("removing %s from the job system: %w", rec.Name, err))
+			return true
+		}
+	}
+	if why.Kind != "" {
+		why.At = e.opts.Now()
+		e.report(ctx, why)
 	}
 	if m.ID == "" {
 		m.ID = rec.ProviderID
@@ -394,11 +373,11 @@ func (e *Engine) discard(ctx context.Context, rec state.Machine, m provider.Mach
 		found, ok, err := e.find(ctx, p, rec.Name)
 		if err != nil {
 			e.deleteFailed(ctx, ev, rec, err)
-			return
+			return true
 		}
 		if !ok {
 			e.retired(ctx, ev, rec.Name, fmt.Sprintf("%s never came up at %s, so there is nothing to delete", rec.Name, p.Name()))
-			return
+			return true
 		}
 		m = found
 	}
@@ -406,9 +385,67 @@ func (e *Engine) discard(ctx context.Context, rec state.Machine, m provider.Mach
 	if err := p.Delete(ctx, m); err != nil {
 		rec.ProviderID = m.ID
 		e.deleteFailed(ctx, ev, rec, err)
-		return
+		return true
 	}
 	e.retired(ctx, ev, rec.Name, fmt.Sprintf("deleted %s (%s) at %s", rec.Name, m.ID, p.Name()))
+	return true
+}
+
+// turnOff turns the jobs of an idle worker off, so that none lands before
+// it goes, and says whether it keeps its machine: a worker that runs a job,
+// or got one anyway, has its jobs turned on again and stays ready and busy.
+// Once jobs may be off, the returned context outlives a stop of Trireme, so
+// that a worker it drained is never left without jobs.
+func (e *Engine) turnOff(ctx context.Context, rec state.Machine, w jobsystem.Worker) (context.Context, context.CancelFunc, bool) {
+	onRecord := rec.State != ""
+	running := w.RunningJobs
+	drained := false
+	var err error
+	if running == 0 && onRecord {
+		err = e.opts.Store.SetMachine(ctx, rec.Name, state.MachineDraining, "", e.opts.Now())
+		if err != nil {
+			err = fmt.Errorf("recording that it drains: %w", err)
+			running = 1
+		}
+	}
+	if running == 0 {
+		running, err = e.opts.Jobs.Drain(ctx, rec.Name)
+		drained = true
+		if err != nil {
+			err = fmt.Errorf("turning its jobs off: %w", err)
+			running = 1
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	if running == 0 {
+		return ctx, cancel, false
+	}
+	now := e.opts.Now()
+	ev := state.Event{At: now, Kind: KindKept, Machine: rec.Name, Provider: rec.Provider, Type: rec.Type, Config: rec.Config,
+		Detail: fmt.Sprintf("%s runs a job, so it stays", rec.Name)}
+	if err != nil {
+		ev.Detail += fmt.Sprintf(" (%v)", err)
+	}
+	// A ready machine whose worker runs a job stays as it was, and that
+	// repeats every pass, so only a change is acted on and recorded.
+	changed := drained || rec.State != state.MachineReady
+	if changed {
+		if err := e.opts.Jobs.Undrain(ctx, rec.Name); err != nil {
+			ev.Detail += fmt.Sprintf("; but turning its jobs on again failed: %v", err)
+		}
+	}
+	if onRecord {
+		if err := e.opts.Store.SetMachine(ctx, rec.Name, state.MachineReady, "", now); err != nil {
+			ev.Detail += fmt.Sprintf("; recording that failed: %v", err)
+		}
+		if err := e.opts.Store.SetBusy(ctx, rec.Name, now); err != nil {
+			ev.Detail += fmt.Sprintf("; recording that failed: %v", err)
+		}
+	}
+	if changed {
+		e.report(ctx, ev)
+	}
+	return ctx, cancel, true
 }
 
 func (e *Engine) retired(ctx context.Context, ev state.Event, name, detail string) {
@@ -428,26 +465,23 @@ func (e *Engine) deleteFailed(ctx context.Context, ev state.Event, rec state.Mac
 	e.report(ctx, ev)
 }
 
-// retire takes the worker out of the job system, if it got that far.
-func (e *Engine) retire(ctx context.Context, name string) error {
+// worker gives the job system's worker name, if it knows one.
+func (e *Engine) worker(ctx context.Context, name string) (jobsystem.Worker, bool, error) {
 	workers, err := e.opts.Jobs.Workers(ctx)
 	if err != nil {
-		return fmt.Errorf("reading workers: %w", err)
+		return jobsystem.Worker{}, false, fmt.Errorf("reading workers: %w", err)
 	}
-	for _, w := range workers {
-		if w.Name == name {
-			if err := e.opts.Jobs.Retire(ctx, name); err != nil {
-				return fmt.Errorf("removing %s from the job system: %w", name, err)
-			}
-		}
+	i := slices.IndexFunc(workers, func(w jobsystem.Worker) bool { return w.Name == name })
+	if i < 0 {
+		return jobsystem.Worker{}, false, nil
 	}
-	return nil
+	return workers[i], true, nil
 }
 
 // find looks up a machine by name among those that carry this Trireme's
 // labels, for a launch that ended before the provider named its id.
 func (e *Engine) find(ctx context.Context, p provider.Provider, name string) (provider.Machine, bool, error) {
-	machines, err := p.List(ctx, e.labels())
+	machines, err := p.List(ctx, e.opts.Owner.Labels())
 	if err != nil {
 		return provider.Machine{}, false, fmt.Errorf("listing machines at %s: %w", p.Name(), err)
 	}
@@ -467,7 +501,7 @@ func (e *Engine) deleteFailedMachines(ctx context.Context, now time.Time) error 
 	}
 	for _, r := range records {
 		if r.State == state.MachineFailed && now.Sub(r.UpdatedAt) >= retryDeleteAfter {
-			e.discard(ctx, r, provider.Machine{ID: r.ProviderID, Name: r.Name, Labels: e.labels()})
+			e.discard(ctx, r, provider.Machine{ID: r.ProviderID, Name: r.Name}, state.Event{})
 		}
 	}
 	return nil
@@ -483,23 +517,17 @@ func (e *Engine) resume(ctx context.Context) error {
 		return err
 	}
 	for _, r := range records {
-		m := provider.Machine{ID: r.ProviderID, Name: r.Name, Type: r.Type, Labels: e.labels()}
-		left := state.Event{At: e.opts.Now(), Kind: KindDeleted, Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config,
+		m := provider.Machine{ID: r.ProviderID, Name: r.Name, Type: r.Type}
+		left := state.Event{Kind: KindDeleted, Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config,
 			Detail: fmt.Sprintf("%s was %s when Trireme last stopped", r.Name, r.State)}
 		switch r.State {
 		case state.MachineLaunching, state.MachineProvisioning:
-			e.report(ctx, left)
-			e.discard(ctx, r, m)
+			e.discard(ctx, r, m, left)
 		case state.MachineEnlisting, state.MachineDraining:
-			busy, err := e.holdsJob(ctx, r.Name)
-			if !busy {
-				left.Detail += ", and runs no job"
-				e.report(ctx, left)
-				e.discard(ctx, r, m)
-				continue
+			left.Detail += ", and runs no job"
+			if !e.discard(ctx, r, m, left) {
+				e.connectAgain(ctx, r, m)
 			}
-			e.keepReady(ctx, r, left.Detail+", but runs a job, so it stays", err)
-			e.connectAgain(ctx, r, m)
 		case state.MachineReady:
 			e.connectAgain(ctx, r, m)
 		}
@@ -513,7 +541,7 @@ func (e *Engine) resume(ctx context.Context) error {
 func (e *Engine) connectAgain(ctx context.Context, r state.Machine, m provider.Machine) {
 	p, err := e.provider(r.Provider)
 	if err == nil {
-		err = p.Connect(e.base, m, e.opts.Jobs.CoordinatorPort())
+		err = e.connect(p, m)
 	}
 	if err != nil {
 		e.report(ctx, state.Event{At: e.opts.Now(), Kind: KindConnectFailed, Machine: r.Name, Provider: r.Provider, Type: r.Type, Config: r.Config,
@@ -532,8 +560,13 @@ func (e *Engine) provider(name string) (provider.Provider, error) {
 	return nil, fmt.Errorf("no provider %s is configured", name)
 }
 
-func (e *Engine) labels() map[string]string {
-	return e.opts.Owner.Labels()
+// connect starts the forward of a machine that runs already. Its wait for
+// the machine to reach the coordinator is bounded, so that a hung probe
+// does not hold up the pass; the forward itself lasts until Disconnect.
+func (e *Engine) connect(p provider.Provider, m provider.Machine) error {
+	ctx, cancel := context.WithTimeout(e.base, connectTimeout)
+	defer cancel()
+	return p.Connect(ctx, m, e.opts.Jobs.CoordinatorPort())
 }
 
 // report records an event that no pass returns, and hands it to Notify.

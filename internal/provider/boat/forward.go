@@ -28,14 +28,14 @@ type forward struct {
 
 // Connect runs `boat forward --reverse`, which Boat's API does not offer, and
 // starts it again whenever it exits. It returns once the machine reaches the
-// port.
+// port, or ctx ends.
 func (p *Provider) Connect(ctx context.Context, m provider.Machine, port int) error {
 	if p.opts.CLI == "" {
 		return errNoCLI
 	}
 	p.mu.Lock()
 	if _, ok := p.forwards[m.ID]; !ok {
-		fctx, cancel := context.WithCancel(ctx)
+		fctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		f := &forward{cancel: cancel, done: make(chan struct{})}
 		p.forwards[m.ID] = f
 		go func() {
