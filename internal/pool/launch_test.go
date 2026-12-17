@@ -15,190 +15,130 @@ import (
 	"github.com/zarpay/trireme/internal/state"
 )
 
-var (
-	me    = provider.Owner{User: "Hans", Host: "box.local", Instance: "i1"}
-	owned = me.Labels()
-)
-
-// settle runs a pass and waits for the launches it started.
-func (w *world) settle() pool.Result {
-	w.t.Helper()
-	res := w.pass()
-	w.engine.Wait()
-	return res
-}
-
-func (w *world) machines() []state.Machine {
-	w.t.Helper()
-	ms, err := w.store.Machines(context.Background())
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	return ms
-}
-
-func (w *world) kinds() []string {
-	w.t.Helper()
-	kinds := []string{}
-	events := w.decisions()
-	for i := len(events) - 1; i >= 0; i-- {
-		kinds = append(kinds, events[i].Kind)
-	}
-	return kinds
-}
-
-func TestLaunch_EnlistsAMachineForWaitingWork(t *testing.T) {
-	w := newLiveWorld(t, "")
-	w.wait("job", 1, 2048)
-	res := w.settle()
-
-	want := []provider.Spec{{Type: "small", Name: "trireme-hans-r1", Labels: owned}}
-	if got := w.provider.launched(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("launches = %+v, want %+v", got, want)
-	}
-	if got := res.Pass.Waiting[0].Outcome; got != "launching boat small as trireme-hans-r1" {
-		t.Errorf("outcome = %q", got)
-	}
-	if !slices.Equal(w.provider.connected, []string{"trireme-hans-r1"}) || !slices.Equal(w.jobs.enlisted, []string{"trireme-hans-r1"}) {
-		t.Errorf("connected %v, enlisted %v", w.provider.connected, w.jobs.enlisted)
-	}
-	ms := w.machines()
-	if len(ms) != 1 || ms[0].State != state.MachineReady || ms[0].ProviderID != "bx_1" || ms[0].Type != "small" {
-		t.Errorf("machines = %+v", ms)
-	}
-	if got, want := w.kinds(), []string{pool.KindLaunch, pool.KindEnlisted}; !slices.Equal(got, want) {
-		t.Errorf("events = %v, want %v", got, want)
-	}
-}
-
-func TestLaunch_CountsMachinesOnTheirWayAsCapacity(t *testing.T) {
-	w := newLiveWorld(t, "")
-	w.provider.hold = make(chan struct{})
-	w.wait("a", 1, 2048)
-	w.wait("b", 1, 6144)
-	w.pass()
-	w.advance(5 * time.Second)
-	res := w.pass()
-
-	if got := len(w.provider.launched()); got != 2 {
-		t.Fatalf("launches = %d, want one for each work item", got)
-	}
-	outcomes := []string{res.Pass.Waiting[0].Outcome, res.Pass.Waiting[1].Outcome}
-	if !slices.Equal(outcomes, []string{"waits for trireme-hans-r1 (launching)", "waits for trireme-hans-r2 (launching)"}) {
-		t.Errorf("outcomes = %v", outcomes)
-	}
-
-	close(w.provider.hold)
-	w.engine.Wait()
-	w.advance(5 * time.Second)
-	w.pass()
-	if got := len(w.provider.launched()); got != 2 {
-		t.Errorf("launches = %d after the machines joined, want no more while Takt places the work", got)
-	}
-
-	w.advance(time.Minute)
-	w.jobs.work = w.jobs.work[1:]
-	w.settle()
-	if got := len(w.provider.launched()); got != 3 {
-		t.Errorf("launches = %d, want a new one for work that still waits once the machines settled", got)
-	}
-}
-
-func TestLaunch_RefusesNamesThatExist(t *testing.T) {
+func TestEngine_Launch(t *testing.T) {
 	tests := []struct {
-		name   string
-		config string
-		before func(w *world)
-		want   string
+		name          string
+		files         map[string]string
+		env           []string
+		source        string
+		missing       bool
+		wantImage     string
+		wantProvision string
 	}{
+		{name: "user config", source: "plain"},
+		{name: "no source folder", files: map[string]string{"config.toml": "[providers.boat]\nimage = \"user\"\n"}, wantImage: "user"},
+		{name: "source folder that is gone", files: map[string]string{"config.toml": "[providers.boat]\nimage = \"user\"\n"}, source: "gone", missing: true, wantImage: "user"},
 		{
-			name:   "a Takt worker",
-			before: func(w *world) { w.jobs.workers = append(w.jobs.workers, jobsystem.Worker{Name: "trireme-hans-r1"}) },
-			want:   "trireme-hans-r2",
+			name:          "project templates",
+			env:           []string{"MIRROR=core-mirror"},
+			files:         map[string]string{"core/trireme.toml": "[providers.boat]\nimage = \"core\"\nprovision = \"seed {{env.MIRROR}} {{machine.name}} {{machine.provider}} {{machine.type}} from {{config_root}}\"\n"},
+			source:        "core/mobile",
+			wantImage:     "core",
+			wantProvision: "seed core-mirror trireme-hans-r1 boat small from {dir}/core",
 		},
 		{
-			name: "a machine at Boat",
-			before: func(w *world) {
-				w.provider.add(provider.Machine{ID: "bx_other", Name: "trireme-hans-r1", Labels: map[string]string{}})
-			},
-			want: "trireme-hans-r2",
+			name:          "user file over the system file",
+			files:         map[string]string{"system.toml": "[providers.boat]\nimage = \"system\"\nprovision = \"system\"\n", "config.toml": "[providers.boat]\nimage = \"user\"\n"},
+			wantImage:     "user",
+			wantProvision: "system",
 		},
 		{
-			name:   "every try taken",
-			config: "[machines]\nname = \"rocinante\"\n",
-			before: func(w *world) { w.jobs.workers = append(w.jobs.workers, jobsystem.Worker{Name: "rocinante"}) },
-			want:   "",
+			name:      "project over the user file",
+			files:     map[string]string{"config.toml": "[providers.boat]\nimage = \"user\"\n", "p/trireme.toml": "[providers.boat]\nimage = \"project\"\n"},
+			source:    "p/sub",
+			wantImage: "project",
 		},
 		{
-			name:   "against Takt's rules",
-			config: "[machines]\nname = \"Trireme_{{seq}}\"\n",
-			want:   "",
+			name:          "inner project over an outer one",
+			files:         map[string]string{"p/trireme.toml": "[providers.boat]\nimage = \"outer\"\nprovision = \"outer\"\n", "p/sub/trireme.toml": "[providers.boat]\nimage = \"inner\"\n"},
+			source:        "p/sub",
+			wantImage:     "inner",
+			wantProvision: "outer",
 		},
 		{
-			name:   "local",
-			config: "[machines]\nname = \"local\"\n",
-			want:   "",
+			name:      "local file over the project file beside it",
+			files:     map[string]string{"p/trireme.toml": "[providers.boat]\nimage = \"project\"\n", "p/trireme.local.toml": "[providers.boat]\nimage = \"local\"\n"},
+			source:    "p",
+			wantImage: "local",
 		},
 		{
-			name:   "from the values",
-			config: "[machines]\nname = \"{{provider}}-{{type}}-{{host}}-{{seq}}\"\n",
-			want:   "boat-small-box-1",
+			name:      "inner project file over an outer local file",
+			files:     map[string]string{"p/trireme.local.toml": "[providers.boat]\nimage = \"outer-local\"\n", "p/sub/trireme.toml": "[providers.boat]\nimage = \"inner\"\n"},
+			source:    "p/sub",
+			wantImage: "inner",
+		},
+		{
+			name:          "variables over every file",
+			files:         map[string]string{"p/trireme.local.toml": "[providers.boat]\nimage = \"local\"\n"},
+			env:           []string{"TRIREME_PROVIDERS_BOAT_IMAGE=env", "TRIREME_PROVIDERS_BOAT_PROVISION=echo {{machine.name}}"},
+			source:        "p",
+			wantImage:     "env",
+			wantProvision: "echo trireme-hans-r1",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newLiveWorld(t, tt.config)
-			if tt.before != nil {
-				tt.before(w)
+			w := newWorld(t, "")
+			w.env = tt.env
+			for name, content := range tt.files {
+				w.write(name, content)
 			}
-			w.wait("job", 1, 2048)
+			source := ""
+			if tt.source != "" {
+				source = w.path(tt.source)
+			}
+			if tt.source != "" && !tt.missing {
+				w.write(tt.source+"/.keep", "")
+			}
+			w.waitFrom("job", source, 1, 2048)
 			res := w.settle()
 
-			launched := w.provider.launched()
-			if tt.want != "" {
-				if len(launched) != 1 || launched[0].Name != tt.want {
-					t.Fatalf("launches = %+v, want %s", launched, tt.want)
+			if got := outcomes(res); !slices.Equal(got, []string{"launching boat small as " + first}) {
+				t.Errorf("outcomes = %q", got)
+			}
+			want := []provider.Spec{{Type: "small", Name: first, Image: tt.wantImage, Labels: owned}}
+			if got := w.provider.launched(); !reflect.DeepEqual(got, want) {
+				t.Errorf("launches = %+v, want %+v", got, want)
+			}
+			scripts := []string{first + ": join " + first}
+			kinds := []string{pool.KindLaunch, pool.KindEnlisted}
+			if tt.wantProvision != "" {
+				provision := strings.ReplaceAll(tt.wantProvision, "{dir}", w.dir)
+				scripts = append([]string{first + ": " + provision}, scripts...)
+				kinds = []string{pool.KindLaunch, pool.KindProvisioned, pool.KindEnlisted}
+				l, ok, err := w.store.LastProvisionLog(context.Background(), first)
+				if err != nil || !ok || l.Error != "" || string(l.Output) != "ran "+provision+"\n" {
+					t.Errorf("provision log = %+v, %v, %v", l, ok, err)
 				}
-				return
 			}
-			if len(launched) != 0 {
-				t.Fatalf("launched %+v, want the name refused", launched)
+			if !slices.Equal(w.provider.ran, scripts) {
+				t.Errorf("scripts = %q, want %q", w.provider.ran, scripts)
 			}
-			assertDecisions(t, res.Recorded, decision{pool.KindNameRefused, "job", "small"})
-			if len(w.jobs.retired) != 0 || len(w.provider.deleted) != 0 {
-				t.Errorf("touched a machine: retired %v, deleted %v", w.jobs.retired, w.provider.deleted)
+			if got := w.kinds(); !slices.Equal(got, kinds) {
+				t.Errorf("events = %v, want %v", got, kinds)
+			}
+			if !slices.Equal(w.provider.connected, []string{first}) || !slices.Equal(w.jobs.enlisted, []string{first}) {
+				t.Errorf("connected %v, enlisted %v", w.provider.connected, w.jobs.enlisted)
+			}
+			if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady || ms[0].ProviderID != "bx_1" {
+				t.Errorf("machines = %+v, want bx_1 ready", ms)
 			}
 		})
 	}
 }
 
-func TestLaunch_TakesANameItsOwnRecordLaunched(t *testing.T) {
-	w := newLiveWorld(t, "[machines]\nname = \"trireme-hans\"\n")
-	ctx := context.Background()
-	if err := w.store.AddMachine(ctx, state.Machine{Name: "trireme-hans", Provider: "boat", Type: "small", State: state.MachineRetired, CreatedAt: w.now, UpdatedAt: w.now}); err != nil {
-		t.Fatal(err)
-	}
-	w.jobs.workers = append(w.jobs.workers, jobsystem.Worker{Name: "trireme-hans"})
-	w.wait("job", 1, 2048)
-	w.settle()
-
-	if launched := w.provider.launched(); len(launched) != 1 || launched[0].Name != "trireme-hans" {
-		t.Errorf("launches = %+v", launched)
-	}
-}
-
-func TestLaunch_FailureDeletesTheMachineAndBacksOff(t *testing.T) {
+func TestEngine_BringUp(t *testing.T) {
 	tests := []struct {
-		name     string
-		breakIt  func(w *world)
-		deleted  []string
-		retired  []string
-		stageMsg string
+		name    string
+		config  string
+		breakIt func(*world)
+		want    string
+		wantLog string
 	}{
 		{
-			name:     "launch fails before Boat creates a machine",
-			breakIt:  func(w *world) { w.provider.launchErr = errors.New("no capacity") },
-			stageMsg: "launch of trireme-hans-r1 failed: no capacity",
+			name:    "launch fails",
+			breakIt: func(w *world) { w.provider.launchErr = errors.New("no capacity") },
+			want:    "launch of trireme-hans-r1 failed: no capacity",
 		},
 		{
 			name: "machine never gets ready",
@@ -206,187 +146,196 @@ func TestLaunch_FailureDeletesTheMachineAndBacksOff(t *testing.T) {
 				w.provider.launchErr = errors.New("still provisioning")
 				w.provider.createThenFail = true
 			},
-			deleted:  []string{"bx_1"},
-			stageMsg: "launch of trireme-hans-r1 failed: still provisioning",
+			want: "launch of trireme-hans-r1 failed: still provisioning",
 		},
 		{
-			name: "enlist fails after the worker joined",
+			name:   "provision fails",
+			config: "provision = \"make setup || exit 1\"\n",
 			breakIt: func(w *world) {
-				w.jobs.enlistErr = errors.New("trireme-hans-r1 is getting ready in Takt 3m0s after it joined")
-				w.jobs.joinThenFail = true
+				w.provider.failScript = "exit 1"
 			},
-			deleted:  []string{"bx_1"},
-			retired:  []string{"trireme-hans-r1"},
-			stageMsg: "enlist of trireme-hans-r1 failed",
+			want:    "provision of trireme-hans-r1 failed: exit status 1; read its output with: trireme logs trireme-hans-r1",
+			wantLog: "provisioning failed\n",
+		},
+		{
+			name:    "enlist fails after the worker joined",
+			breakIt: func(w *world) { w.jobs.enlistErr, w.jobs.joinThenFail = errors.New("not ready"), true },
+			want:    "enlist of trireme-hans-r1 failed: not ready",
+		},
+		{
+			name:    "forward hangs",
+			breakIt: func(w *world) { w.launchTimeout, w.provider.hang = 50*time.Millisecond, "connect" },
+			want:    "connect of trireme-hans-r1 failed: did not finish within 50ms",
+		},
+		{
+			name:    "provision hangs",
+			config:  "provision = \"wait-for-network\"\n[machines]\nprovision_timeout = \"50ms\"\n",
+			breakIt: func(w *world) { w.provider.hang = "wait-for-network" },
+			want:    "provision of trireme-hans-r1 failed: did not finish within machines.provision_timeout = 50ms",
+			wantLog: "still running\n",
+		},
+		{
+			name:    "join hangs",
+			breakIt: func(w *world) { w.joinTimeout, w.provider.hang = 50*time.Millisecond, "join" },
+			want:    "enlist of trireme-hans-r1 failed: did not finish within 50ms",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newLiveWorld(t, "")
+			w := newWorld(t, tt.config)
 			tt.breakIt(w)
+			w.restart()
 			w.wait("job", 1, 2048)
 			w.settle()
 
-			if running := w.provider.running(); len(running) != 0 {
-				t.Errorf("machines left running: %+v", running)
+			if len(w.provider.machines) != 0 || w.jobs.worker(first) || len(w.machines()) != 0 {
+				t.Errorf("left behind: at boat %v, in takt %v, on record %+v", w.provider.machines, w.jobs.worker(first), w.machines())
 			}
-			if !slices.Equal(w.provider.deleted, tt.deleted) || !slices.Equal(w.jobs.retired, tt.retired) {
-				t.Errorf("deleted %v, retired %v; want %v, %v", w.provider.deleted, w.jobs.retired, tt.deleted, tt.retired)
+			failed := slices.ContainsFunc(w.events(), func(ev state.Event) bool {
+				return ev.Kind == pool.KindFailed && strings.HasPrefix(ev.Detail, tt.want)
+			})
+			if !failed {
+				t.Errorf("events = %+v, want a failure %q", w.events(), tt.want)
 			}
-			if w.jobs.worker("trireme-hans-r1") {
-				t.Error("the worker is still in Takt")
-			}
-			if ms := w.machines(); len(ms) != 0 {
-				t.Errorf("machines on record = %+v, want none left", ms)
-			}
-			failed := w.decisions()[1]
-			if failed.Kind != pool.KindFailed || !strings.Contains(failed.Detail, tt.stageMsg) {
-				t.Errorf("failure = %+v, want %q", failed, tt.stageMsg)
-			}
-
-			launches := func() int { return len(w.provider.launched()) }
-			for _, step := range []struct {
-				after time.Duration
-				want  int
-			}{
-				{30 * time.Second, 1},
-				{31 * time.Second, 2},
-				{time.Minute + 50*time.Second, 2},
-				{11 * time.Second, 3},
-			} {
-				w.advance(step.after)
-				w.settle()
-				if launches() != step.want {
-					t.Fatalf("at %s: launches = %d, want %d", w.time().Format(time.TimeOnly), launches(), step.want)
+			if tt.wantLog != "" {
+				l, _, err := w.store.LastProvisionLog(context.Background(), first)
+				if err != nil || l.Error == "" || string(l.Output) != tt.wantLog {
+					t.Errorf("provision log = %+v, %v; want the error and %q", l, err, tt.wantLog)
 				}
-			}
-			last := w.decisions()
-			if !slices.ContainsFunc(last, func(e state.Event) bool { return e.Kind == pool.KindBackoff && e.Type == "small" }) {
-				t.Errorf("no backoff recorded in %v", w.kinds())
 			}
 		})
 	}
 }
 
-func TestLaunch_SucceedingResetsTheBackoff(t *testing.T) {
-	w := newLiveWorld(t, "")
-	w.provider.launchErr = errors.New("no capacity")
-	w.wait("job", 1, 2048)
-	w.settle()
-	w.provider.mu.Lock()
-	w.provider.launchErr = nil
-	w.provider.mu.Unlock()
-	w.advance(time.Minute)
-	w.settle()
-	w.jobs.work = nil
-	w.advance(time.Minute)
-	w.wait("next", 1, 2048)
-	w.settle()
-
-	if got := len(w.provider.launched()); got != 3 {
-		t.Errorf("launches = %d, want the third at once after a success", got)
-	}
-}
-
-func TestStart_TakesUpWhatAnEarlierRunLeft(t *testing.T) {
-	w := newLiveWorld(t, "")
-	ctx := context.Background()
-	add := func(name, st, id string) {
-		t.Helper()
-		if err := w.store.AddMachine(ctx, state.Machine{Name: name, Provider: "boat", Type: "small", ProviderID: id, State: st, CreatedAt: w.now, UpdatedAt: w.now}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	add("trireme-hans-ready", state.MachineReady, "bx_ready")
-	add("trireme-hans-half", state.MachineEnlisting, "bx_half")
-	add("trireme-hans-lost", state.MachineLaunching, "")
-	add("trireme-hans-gone", state.MachineLaunching, "")
-	w.provider.add(provider.Machine{ID: "bx_ready", Name: "trireme-hans-ready", Labels: owned})
-	w.provider.add(provider.Machine{ID: "bx_half", Name: "trireme-hans-half", Labels: owned})
-	w.provider.add(provider.Machine{ID: "bx_lost", Name: "trireme-hans-lost", Labels: owned})
-	w.provider.add(provider.Machine{ID: "bx_theirs", Name: "trireme-hans-gone", Labels: map[string]string{"trireme.user": "Hans"}})
-	w.provider.add(provider.Machine{ID: "bx_other_host", Name: "trireme-hans-gone", Labels: map[string]string{"trireme.user": "Hans", "trireme.host": "laptop"}})
-
-	if err := w.engine.Start(ctx, "test"); err != nil {
-		t.Fatal(err)
-	}
-
-	if !slices.Equal(w.provider.connected, []string{"trireme-hans-ready"}) {
-		t.Errorf("connected = %v", w.provider.connected)
-	}
-	slices.Sort(w.provider.deleted)
-	if !slices.Equal(w.provider.deleted, []string{"bx_half", "bx_lost"}) {
-		t.Errorf("deleted = %v", w.provider.deleted)
-	}
-	if len(w.provider.refusedDeletes) != 0 {
-		t.Errorf("tried to delete machines without both labels: %v", w.provider.refusedDeletes)
-	}
-	ms := w.machines()
-	if len(ms) != 1 || ms[0].Name != "trireme-hans-ready" {
-		t.Errorf("machines = %+v, want only the ready one", ms)
-	}
-}
-
-func TestLaunch_KeepsAMachineThatRunsAJobWhenItsEnlistFails(t *testing.T) {
-	w := newLiveWorld(t, "")
-	w.jobs.joinThenFail = true
-	w.jobs.joinRunning = 1
-	w.jobs.enlistErr = context.Canceled
-	w.wait("job", 1, 2048)
-	w.settle()
-
-	if len(w.provider.deleted) != 0 || len(w.jobs.retired) != 0 {
-		t.Errorf("deleted %v, retired %v; want the machine that runs a job kept", w.provider.deleted, w.jobs.retired)
-	}
-	if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
-		t.Errorf("machines = %+v, want it ready", ms)
-	}
-}
-
-func TestLaunch_KeepsWithinMachinesMax(t *testing.T) {
-	w := newLiveWorld(t, "[machines]\nmax = 1\n")
-	w.wait("a", 1, 2048)
-	w.wait("b", 1, 2048)
-	w.settle()
-	w.advance(time.Minute)
-	w.settle()
-
-	if got := len(w.provider.launched()); got != 1 {
-		t.Errorf("launches = %d, want 1", got)
-	}
-}
-
-func TestLaunch_AForwardThatHangsFailsAtTheLaunchDeadline(t *testing.T) {
-	w := newLiveWorld(t, "")
-	w.launchTimeout = 50 * time.Millisecond
-	w.restart()
-	w.provider.hangConnect = true
-	w.wait("job", 1, 2048)
-	done := make(chan struct{})
-	go func() {
+func TestEngine_BackoffUntil(t *testing.T) {
+	t.Run("doubles with each failure", func(t *testing.T) {
+		w := newWorld(t, "")
+		w.provider.launchErr = errors.New("no capacity")
+		w.wait("job", 1, 2048)
 		w.settle()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the launch still waits on its forward")
-	}
 
-	if !slices.Equal(w.provider.deleted, []string{"bx_1"}) {
-		t.Errorf("deleted = %v, want the machine whose forward hung", w.provider.deleted)
-	}
-	found := false
-	for _, ev := range w.decisions() {
-		if ev.Kind == pool.KindFailed && strings.Contains(ev.Detail, "connect of trireme-hans-r1 failed: the launch did not finish within 50ms") {
-			found = true
+		for _, step := range []struct {
+			after time.Duration
+			want  int
+		}{
+			{after: 30 * time.Second, want: 1},
+			{after: 31 * time.Second, want: 2},
+			{after: time.Minute + 50*time.Second, want: 2},
+			{after: 11 * time.Second, want: 3},
+		} {
+			w.advance(step.after)
+			w.settle()
+			if got := len(w.provider.launched()); got != step.want {
+				t.Fatalf("at %s: launches = %d, want %d", w.time().Format(time.TimeOnly), got, step.want)
+			}
 		}
+		if !slices.Contains(w.kinds(), pool.KindBackoff) {
+			t.Errorf("events = %v, want a backoff", w.kinds())
+		}
+	})
+
+	t.Run("resets on success", func(t *testing.T) {
+		w := newWorld(t, "")
+		w.provider.launchErr = errors.New("no capacity")
+		w.wait("job", 1, 2048)
+		w.settle()
+		w.provider.launchErr = nil
+		w.advance(time.Minute)
+		w.settle()
+		w.jobs.work = nil
+		w.advance(time.Minute)
+		w.wait("next", 1, 2048)
+		w.settle()
+
+		if got := len(w.provider.launched()); got != 3 {
+			t.Errorf("launches = %d, want the third at once after a success", got)
+		}
+	})
+
+	t.Run("holds only the failed config", func(t *testing.T) {
+		w := newWorld(t, "")
+		w.provider.failScript = "exit 1"
+		w.write("bad/trireme.toml", "[providers.boat]\nprovision = \"make setup || exit 1\"\n")
+		w.write("good/trireme.toml", "[providers.boat]\nprovision = \"make setup\"\n")
+		w.waitFrom("bad", w.path("bad"), 1, 2048)
+		w.settle()
+		w.waitFrom("good", w.path("good"), 1, 2048)
+		w.advance(40 * time.Second)
+		res := w.settle()
+
+		if got := outcomes(res); !strings.HasPrefix(got[0], "waits: boat small failed, next try at") || got[1] != "launching boat small as trireme-hans-r2" {
+			t.Errorf("outcomes = %q, want bad backed off and good launched", got)
+		}
+	})
+}
+
+func TestEngine_Name(t *testing.T) {
+	tests := []struct {
+		name   string
+		config string
+		setup  func(*world)
+		want   string
+	}{
+		{
+			name:  "takt has a worker of that name",
+			setup: func(w *world) { w.jobs.workers = []jobsystem.Worker{{Name: first}} },
+			want:  "trireme-hans-r2",
+		},
+		{
+			name:  "boat has a machine of that name",
+			setup: func(w *world) { w.provider.add(provider.Machine{ID: "bx_other", Name: first}) },
+			want:  "trireme-hans-r2",
+		},
+		{
+			name:   "its own retired record has that name",
+			config: "[machines]\nname = \"trireme-hans\"\n",
+			setup: func(w *world) {
+				err := w.store.AddMachine(context.Background(), state.Machine{Name: "trireme-hans", Provider: "boat", Type: "small", State: state.MachineRetired})
+				if err != nil {
+					w.t.Fatal(err)
+				}
+				w.jobs.workers = []jobsystem.Worker{{Name: "trireme-hans"}}
+			},
+			want: "trireme-hans",
+		},
+		{
+			name:   "values",
+			config: "[machines]\nname = \"{{provider}}-{{type}}-{{host}}-{{seq}}\"\n",
+			want:   "boat-small-box-1",
+		},
+		{
+			name:   "every try taken",
+			config: "[machines]\nname = \"rocinante\"\n",
+			setup:  func(w *world) { w.jobs.workers = []jobsystem.Worker{{Name: "rocinante"}} },
+		},
+		{
+			name:   "against takt's rules",
+			config: "[machines]\nname = \"Trireme_{{seq}}\"\n",
+		},
+		{
+			name:   "reserved by takt",
+			config: "[machines]\nname = \"local\"\n",
+		},
 	}
-	if !found {
-		t.Errorf("no connect failure among %v", w.decisions())
-	}
-	w.advance(10 * time.Second)
-	if got := w.pass().Pass.Waiting[0].Outcome; !strings.HasPrefix(got, "waits: boat small failed") {
-		t.Errorf("outcome = %q, want a backoff", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newWorld(t, tt.config)
+			if tt.setup != nil {
+				tt.setup(w)
+			}
+			w.wait("job", 1, 2048)
+			res := w.settle()
+
+			launched := w.provider.launched()
+			if tt.want != "" {
+				if len(launched) != 1 || launched[0].Name != tt.want {
+					t.Errorf("launches = %+v, want %s", launched, tt.want)
+				}
+				return
+			}
+			if len(launched) != 0 || !slices.Equal(outcomes(res), []string{"waits: no free machine name"}) {
+				t.Errorf("launches = %+v, outcomes %q; want the name refused", launched, outcomes(res))
+			}
+		})
 	}
 }

@@ -18,73 +18,66 @@ import (
 )
 
 const (
-	KindStart        = "start"
-	KindPlanLaunch   = "plan-launch"
-	KindNoType       = "no-type"
-	KindPoolFull     = "pool-full"
-	KindCatalogStale = "catalog-stale"
-	KindCovered      = "covered"
-	KindBackoff      = "backoff"
-	KindNameRefused  = "name-refused"
-	KindEnlisted     = "enlisted"
-	KindFailed       = "failed"
-	KindDeleted      = "deleted"
-	KindConfigError  = "config-error"
+	KindStart           = "start"
+	KindPlanLaunch      = "plan-launch"
+	KindNoType          = "no-type"
+	KindPoolFull        = "pool-full"
+	KindCatalogStale    = "catalog-stale"
+	KindCovered         = "covered"
+	KindBackoff         = "backoff"
+	KindNameRefused     = "name-refused"
+	KindConfigError     = "config-error"
+	KindLaunch          = "launch"
+	KindProvisioned     = "provisioned"
+	KindEnlisted        = "enlisted"
+	KindFailed          = "failed"
+	KindDeleted         = "deleted"
+	KindDeleteFailed    = "delete-failed"
+	KindConnectFailed   = "connect-failed"
+	KindRetire          = "retire"
+	KindKept            = "kept"
+	KindVanished        = "vanished"
+	KindRemoved         = "removed"
+	KindLost            = "lost"
+	KindReconnect       = "reconnect"
+	KindOffline         = "offline"
+	KindKeepAliveFailed = "keep-alive-failed"
+	KindAbandoned       = "abandoned"
+)
 
+const (
 	catalogMaxAge     = 24 * time.Hour
 	catalogRetryAfter = time.Hour
 
-	// The job system does not always say that only room holds work (Takt
-	// says so only when several machines could run it), so other waiting
-	// work counts once it has had time to start.
+	// Takt marks work as waiting for room only when several machines could run it.
 	unmetAfter = 10 * time.Second
 )
 
 type Options struct {
-	Jobs        jobsystem.Adapter
-	Providers   []provider.Provider
-	Store       *state.Store
-	Now         func() time.Time
-	Config      config.Layers
-	CatalogPath string
-	DryRun      bool
-	// Owner is this Trireme. Its machines carry its labels, and their
-	// names may use its user and host.
-	Owner provider.Owner
-	// Rand gives {{rand}} in machine names. Nil means a random suffix.
-	Rand func() string
-	// JoinTimeout bounds the join of a machine to the job system. Zero
-	// means 5 minutes.
-	JoinTimeout time.Duration
-	// LaunchTimeout bounds a machine's launch and its forward. Zero means
-	// 15 minutes.
+	Jobs          jobsystem.Adapter
+	Providers     []provider.Provider
+	Store         *state.Store
+	Now           func() time.Time
+	Config        config.Layers
+	CatalogPath   string
+	DryRun        bool
+	Owner         provider.Owner
+	Rand          func() string
+	JoinTimeout   time.Duration
 	LaunchTimeout time.Duration
-	// Notify hears of the events that happen between passes, such as a
-	// machine that joined or failed. It may be called from several
-	// goroutines at once.
-	Notify func(state.Event)
+	Notify        func(state.Event) // called from launch goroutines too
 }
 
 type Engine struct {
-	opts             Options
+	opts      Options
+	providers map[string]provider.Provider
+	inFlight  sync.WaitGroup
+
+	lastGood         config.Config
+	hasGood          bool
 	lastRefreshTried time.Time
-	// base outlives each pass: launches and forwards run on it.
-	base     context.Context
-	inFlight sync.WaitGroup
-	// reconnected holds when each offline machine's forward was restarted.
-	reconnected map[string]time.Time
-	// keptAlive holds when each live machine's stop was last moved ahead.
-	keptAlive map[string]time.Time
-	// offlineKept holds when an offline machine was last kept, as for a job
-	// Takt reports there.
-	offlineKept map[string]time.Time
-	// deleteTried holds when the delete of each failed machine was last
-	// tried.
-	deleteTried map[string]time.Time
-	// lastGood is the last base config that resolved, which retires
-	// machines while the config is broken.
-	lastGood config.Config
-	haveGood bool
+	reconnected      map[string]time.Time
+	keptAlive        map[string]time.Time
 }
 
 type Result struct {
@@ -97,19 +90,24 @@ func New(opts Options) *Engine {
 		opts.Rand = randomSuffix
 	}
 	if opts.JoinTimeout == 0 {
-		opts.JoinTimeout = defaultJoinTimeout
+		opts.JoinTimeout = 5 * time.Minute
 	}
 	if opts.LaunchTimeout == 0 {
-		opts.LaunchTimeout = defaultLaunchTimeout
+		opts.LaunchTimeout = 15 * time.Minute
 	}
-	return &Engine{opts: opts, base: context.Background(), reconnected: map[string]time.Time{}, keptAlive: map[string]time.Time{},
-		offlineKept: map[string]time.Time{}, deleteTried: map[string]time.Time{}}
+	e := &Engine{
+		opts:        opts,
+		providers:   map[string]provider.Provider{},
+		reconnected: map[string]time.Time{},
+		keptAlive:   map[string]time.Time{},
+	}
+	for _, p := range opts.Providers {
+		e.providers[p.Name()] = p
+	}
+	return e
 }
 
-// Start records the start and takes up the machines an earlier run left:
-// it connects the ready ones again and deletes those caught mid-launch.
 func (e *Engine) Start(ctx context.Context, detail string) error {
-	e.base = ctx
 	if err := e.opts.Store.Record(ctx, state.Event{At: e.opts.Now(), Kind: KindStart, Detail: detail}); err != nil {
 		return err
 	}
@@ -119,294 +117,254 @@ func (e *Engine) Start(ctx context.Context, detail string) error {
 	return e.resume(ctx)
 }
 
-// Wait returns once every launch that a pass started has ended.
 func (e *Engine) Wait() {
 	e.inFlight.Wait()
 }
 
 func (e *Engine) Pass(ctx context.Context) (Result, error) {
 	now := e.opts.Now()
-	res := Result{Pass: state.Pass{At: now, DryRun: e.opts.DryRun, Waiting: []state.Waiting{}}}
-	base, err := e.resolveBase()
-	if !e.opts.DryRun {
-		if err := e.keepAlive(ctx, now); err != nil {
-			return res, err
-		}
-	}
-	// Machines bill while they run, so retiring them does not wait for a
-	// config or a catalogue that planning needs.
-	if !e.opts.DryRun {
-		if err := e.deleteFailedMachines(ctx, now); err != nil {
-			return res, err
-		}
-		if e.haveGood {
-			if err := e.reconcile(ctx, now, e.lastGood); err != nil {
-				return res, err
-			}
-		}
-	}
-	if err != nil {
-		return res, err
-	}
-	cat, err := e.catalog(ctx, now, &res)
-	if err != nil {
-		return res, err
-	}
-	work, err := e.opts.Jobs.Work(ctx)
-	if err != nil {
-		return res, fmt.Errorf("reading waiting work: %w", err)
-	}
-	poolSize, err := e.opts.Store.PoolSize(ctx)
-	if err != nil {
-		return res, err
-	}
-	coming, err := e.coming(ctx, now, cat)
-	if err != nil {
-		return res, err
-	}
-	launcher := &launcher{engine: e, now: now, provisionTimeout: base.Machines.ProvisionTimeout}
-	configs := map[string]configResult{}
+	p := &planner{Engine: e, now: now}
+	p.res.Pass = state.Pass{At: now, DryRun: e.opts.DryRun, Waiting: []state.Waiting{}}
+	err := p.run(ctx)
+	return p.res, err
+}
 
-	slices.SortStableFunc(work, func(a, b jobsystem.Work) int {
-		return a.WaitingSince.Compare(b.WaitingSince)
-	})
-	planned := 0
+type planner struct {
+	*Engine
+	now    time.Time
+	cat    catalog.Catalog
+	coming []state.Machine
+	up     int
+	res    Result
+}
+
+func (p *planner) run(ctx context.Context) error {
+	base, cfgErr := p.opts.Config.Resolve("")
+	if cfgErr == nil {
+		p.lastGood, p.hasGood = base, true
+	}
+	// Machines bill while they run, so tending them waits for no config or catalogue.
+	if !p.opts.DryRun {
+		if err := p.tend(ctx, p.now); err != nil {
+			return err
+		}
+	}
+	if cfgErr != nil {
+		return cfgErr
+	}
+
+	var err error
+	if p.cat, err = p.catalog(ctx); err != nil {
+		return err
+	}
+	work, err := p.opts.Jobs.Work(ctx)
+	if err != nil {
+		return fmt.Errorf("reading waiting work: %w", err)
+	}
+	if p.up, err = p.opts.Store.PoolSize(ctx); err != nil {
+		return err
+	}
+	if p.coming, err = p.comingMachines(ctx); err != nil {
+		return err
+	}
+
+	slices.SortStableFunc(work, func(a, b jobsystem.Work) int { return a.WaitingSince.Compare(b.WaitingSince) })
 	for _, w := range work {
-		waiting := state.Waiting{
+		outcome, err := p.place(ctx, w, base.Machines.Max)
+		if err != nil {
+			return err
+		}
+		p.res.Pass.Waiting = append(p.res.Pass.Waiting, state.Waiting{
 			Work:         w.ID,
 			Source:       w.Source,
 			Cores:        w.Requirements.Cores,
 			MemoryMB:     w.Requirements.MemoryMB,
 			Traits:       w.Requirements.Traits,
 			WaitingSince: w.WaitingSince,
-		}
-		if !w.WaitsForRoom && now.Sub(w.WaitingSince) < unmetAfter {
-			waiting.Outcome = "left to the job system for now"
-			res.Pass.Waiting = append(res.Pass.Waiting, waiting)
-			continue
-		}
-
-		needs := Needs(w.Requirements)
-		noRoom := "job system: " + w.Reason
-		if w.Reason == "" {
-			noRoom = fmt.Sprintf("waited %s", now.Sub(w.WaitingSince).Round(time.Second))
-		}
-		event := state.Event{At: now, Work: w.ID}
-		cfg, err := e.resolve(configs, w.Source)
-		if err != nil {
-			event.Kind = KindConfigError
-			event.Detail = fmt.Sprintf("needs %s; %s; its config is broken: %v", needs, noRoom, err)
-			waiting.Outcome = fmt.Sprintf("waits: config: %v", err)
-			res.Pass.Waiting = append(res.Pass.Waiting, waiting)
-			if err := e.recordUnlessRepeated(ctx, event, &res); err != nil {
-				return res, err
-			}
-			continue
-		}
-		t, prov, ok := e.cheapest(cat, cfg, w.Requirements)
-		var until time.Time
-		var machine config.Machine
-		if ok {
-			machine, _ = cfg.Machine(prov)
-			event.Config = machine.Key()
-			if until, err = e.backoffUntil(ctx, prov, t.Name, event.Config); err != nil {
-				return res, err
-			}
-		}
-		launched := false
-		switch m, covered := coming.claim(w.Requirements, event.Config); {
-		case covered:
-			event.Kind, event.Provider, event.Type, event.Machine = KindCovered, m.Provider, m.Type, m.Name
-			event.Detail = fmt.Sprintf("needs %s; %s; %s %s, which is %s, will take it", needs, noRoom, m.Provider, m.Name, m.State)
-			waiting.Outcome = fmt.Sprintf("waits for %s (%s)", m.Name, m.State)
-		case !ok:
-			event.Kind = KindNoType
-			event.Detail = fmt.Sprintf("needs %s; %s; no machine type in the catalogue fits", needs, noRoom)
-			waiting.Outcome = "fits no machine type"
-		case now.Before(until):
-			event.Kind, event.Provider, event.Type = KindBackoff, prov, t.Name
-			event.Detail = fmt.Sprintf("needs %s; %s; %s %s failed and is not tried again before %s", needs, noRoom, prov, t.Name, until.Local().Format("15:04:05"))
-			waiting.Outcome = fmt.Sprintf("waits: %s %s failed, next try at %s", prov, t.Name, until.Local().Format("15:04:05"))
-		case poolSize+planned >= base.Machines.Max:
-			event.Kind, event.Provider, event.Type = KindPoolFull, prov, t.Name
-			event.Detail = fmt.Sprintf("needs %s; %s; %s %s would fit, but the pool is full at machines.max = %d", needs, noRoom, prov, t.Name, base.Machines.Max)
-			waiting.Outcome = fmt.Sprintf("waits: the pool is full (machines.max = %d)", base.Machines.Max)
-		default:
-			event.Kind, event.Provider, event.Type = KindPlanLaunch, prov, t.Name
-			event.Detail = fmt.Sprintf("needs %s; %s; %s %s is the cheapest type that fits, at $%.3f/h", needs, noRoom, prov, t.Name, t.HourlyUSD)
-			waiting.Outcome = fmt.Sprintf("launch %s %s", prov, t.Name)
-			if e.opts.DryRun {
-				planned++
-				waiting.Outcome = "would " + waiting.Outcome
-				break
-			}
-			name, err := launcher.name(ctx, cfg, prov, t.Name)
-			var refused *nameRefusedError
-			if errors.As(err, &refused) {
-				event.Kind = KindNameRefused
-				event.Detail = fmt.Sprintf("needs %s; %s; %v", needs, noRoom, err)
-				waiting.Outcome = "waits: no free machine name"
-				break
-			}
-			if err != nil {
-				return res, err
-			}
-			planned++
-			launched = true
-			event.Kind, event.Machine = KindLaunch, name
-			waiting.Outcome = fmt.Sprintf("launching %s %s as %s", prov, t.Name, name)
-		}
-		res.Pass.Waiting = append(res.Pass.Waiting, waiting)
-		if launched {
-			if err := launcher.start(ctx, event, machine); err != nil {
-				return res, err
-			}
-			res.Recorded = append(res.Recorded, event)
-			continue
-		}
-		if err := e.recordUnlessRepeated(ctx, event, &res); err != nil {
-			return res, err
-		}
+			Outcome:      outcome,
+		})
 	}
-	if err := e.keepMin(ctx, now, base, cat, launcher, poolSize+planned, &res); err != nil {
-		return res, err
-	}
-	if err := e.opts.Store.SavePass(ctx, res.Pass); err != nil {
-		return res, err
-	}
-	return res, nil
-}
-
-// resolveBase gives the config of work from no project. It holds the
-// settings of the whole pool, such as machines.min.
-func (e *Engine) resolveBase() (config.Config, error) {
-	base, err := e.opts.Config.Resolve("")
-	if err == nil {
-		e.lastGood, e.haveGood = base, true
-	}
-	return base, err
-}
-
-type configResult struct {
-	cfg config.Config
-	err error
-}
-
-// resolve gives the config for work from workDir, once per pass for each
-// folder.
-func (e *Engine) resolve(cache map[string]configResult, workDir string) (config.Config, error) {
-	r, ok := cache[workDir]
-	if !ok {
-		r.cfg, r.err = e.opts.Config.Resolve(workDir)
-		cache[workDir] = r
-	}
-	return r.cfg, r.err
-}
-
-func (e *Engine) recordUnlessRepeated(ctx context.Context, ev state.Event, res *Result) error {
-	recorded, err := e.recordIfChanged(ctx, ev)
-	if err != nil {
+	if err := p.keepMin(ctx, base); err != nil {
 		return err
 	}
-	if recorded {
-		res.Recorded = append(res.Recorded, ev)
-	}
-	return nil
+	return p.opts.Store.SavePass(ctx, p.res.Pass)
 }
 
-// keepMin launches the cheapest machines until machines.min are up. They
-// launch with the config of work from no project.
-func (e *Engine) keepMin(ctx context.Context, now time.Time, cfg config.Config, cat catalog.Catalog, l *launcher, up int, res *Result) error {
-	for ; up < cfg.Machines.Min; up++ {
-		t, prov, ok := e.cheapest(cat, cfg, jobsystem.Requirements{})
+func (p *planner) place(ctx context.Context, w jobsystem.Work, maxUp int) (string, error) {
+	if !w.WaitsForRoom && p.now.Sub(w.WaitingSince) < unmetAfter {
+		return "left to the job system for now", nil
+	}
+	reason := "job system: " + w.Reason
+	if w.Reason == "" {
+		reason = fmt.Sprintf("waited %s", p.now.Sub(w.WaitingSince).Round(time.Second))
+	}
+	why := fmt.Sprintf("needs %s; %s", Needs(w.Requirements), reason)
+	ev := state.Event{At: p.now, Work: w.ID}
+
+	cfg, err := p.opts.Config.Resolve(w.Source)
+	if err != nil {
+		ev.Kind, ev.Detail = KindConfigError, fmt.Sprintf("%s; its config is broken: %v", why, err)
+		return fmt.Sprintf("waits: config: %v", err), p.record(ctx, ev)
+	}
+	t, prov, fits := p.cheapest(cfg, w.Requirements)
+	if fits {
+		machine, _ := cfg.Machine(prov)
+		ev.Config = machine.Key()
+	}
+	if m, ok := p.claim(w.Requirements, ev.Config); ok {
+		ev.Kind, ev.Provider, ev.Type, ev.Machine = KindCovered, m.Provider, m.Type, m.Name
+		ev.Detail = fmt.Sprintf("%s; %s %s, which is %s, will take it", why, m.Provider, m.Name, m.State)
+		return fmt.Sprintf("waits for %s (%s)", m.Name, m.State), p.record(ctx, ev)
+	}
+	if !fits {
+		ev.Kind, ev.Detail = KindNoType, why+"; no machine type in the catalogue fits"
+		return "fits no machine type", p.record(ctx, ev)
+	}
+
+	ev.Provider, ev.Type = prov, t.Name
+	until, err := p.backoffUntil(ctx, ev)
+	if err != nil {
+		return "", err
+	}
+	if p.now.Before(until) {
+		next := until.Local().Format(time.TimeOnly)
+		ev.Kind = KindBackoff
+		ev.Detail = fmt.Sprintf("%s; %s %s failed and is not tried again before %s", why, prov, t.Name, next)
+		return fmt.Sprintf("waits: %s %s failed, next try at %s", prov, t.Name, next), p.record(ctx, ev)
+	}
+	if p.up >= maxUp {
+		ev.Kind = KindPoolFull
+		ev.Detail = fmt.Sprintf("%s; %s %s would fit, but the pool is full at machines.max = %d", why, prov, t.Name, maxUp)
+		return fmt.Sprintf("waits: the pool is full (machines.max = %d)", maxUp), p.record(ctx, ev)
+	}
+
+	ev.Kind = KindPlanLaunch
+	ev.Detail = fmt.Sprintf("%s; %s %s is the cheapest type that fits, at $%.3f/h", why, prov, t.Name, t.HourlyUSD)
+	if p.opts.DryRun {
+		p.up++
+		return fmt.Sprintf("would launch %s %s", prov, t.Name), p.record(ctx, ev)
+	}
+	name, err := p.launch(ctx, ev, cfg)
+	var refused *nameRefusedError
+	if errors.As(err, &refused) {
+		ev.Kind, ev.Detail = KindNameRefused, fmt.Sprintf("%s; %v", why, err)
+		return "waits: no free machine name", p.record(ctx, ev)
+	}
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("launching %s %s as %s", prov, t.Name, name), nil
+}
+
+func (p *planner) keepMin(ctx context.Context, cfg config.Config) error {
+	for p.up < cfg.Machines.Min {
+		t, prov, ok := p.cheapest(cfg, jobsystem.Requirements{})
 		if !ok {
 			return nil
 		}
 		machine, _ := cfg.Machine(prov)
-		until, err := e.backoffUntil(ctx, prov, t.Name, machine.Key())
-		if err != nil || now.Before(until) {
+		ev := state.Event{At: p.now, Kind: KindPlanLaunch, Provider: prov, Type: t.Name, Config: machine.Key()}
+		until, err := p.backoffUntil(ctx, ev)
+		if err != nil || p.now.Before(until) {
 			return err
 		}
-		ev := state.Event{At: now, Kind: KindPlanLaunch, Provider: prov, Type: t.Name, Config: machine.Key(),
-			Detail: fmt.Sprintf("machines.min = %d, and %d are up; %s %s is the cheapest type, at $%.3f/h", cfg.Machines.Min, up, prov, t.Name, t.HourlyUSD)}
-		if e.opts.DryRun {
-			if err := e.recordUnlessRepeated(ctx, ev, res); err != nil {
+		ev.Detail = fmt.Sprintf("machines.min = %d, and %d are up; %s %s is the cheapest type, at $%.3f/h",
+			cfg.Machines.Min, p.up, prov, t.Name, t.HourlyUSD)
+		if p.opts.DryRun {
+			p.up++
+			if err := p.record(ctx, ev); err != nil {
 				return err
 			}
 			continue
 		}
-		name, err := l.name(ctx, cfg, prov, t.Name)
+		_, err = p.launch(ctx, ev, cfg)
 		var refused *nameRefusedError
 		if errors.As(err, &refused) {
 			ev.Kind, ev.Detail = KindNameRefused, fmt.Sprintf("machines.min = %d; %v", cfg.Machines.Min, err)
-			return e.recordUnlessRepeated(ctx, ev, res)
+			return p.record(ctx, ev)
 		}
 		if err != nil {
 			return err
 		}
-		ev.Kind, ev.Machine = KindLaunch, name
-		if err := l.start(ctx, ev, machine); err != nil {
-			return err
-		}
-		res.Recorded = append(res.Recorded, ev)
 	}
 	return nil
 }
 
-// recordIfChanged keeps the log to one line per decision: a pass runs every
-// few seconds and mostly repeats the last one.
-func (e *Engine) recordIfChanged(ctx context.Context, ev state.Event) (bool, error) {
-	last, ok, err := e.opts.Store.LastEventFor(ctx, ev.Work)
+func (p *planner) launch(ctx context.Context, ev state.Event, cfg config.Config) (string, error) {
+	prov := p.providers[ev.Provider]
+	name, err := p.name(ctx, prov, cfg.Machines.Name, ev.Type)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	if ok && last.Kind == ev.Kind && last.Provider == ev.Provider && last.Type == ev.Type && last.Machine == ev.Machine && last.Config == ev.Config && (ev.Kind != KindConfigError || last.Detail == ev.Detail) {
-		return false, nil
+	ev.Kind, ev.Machine = KindLaunch, name
+	if err := p.start(ctx, prov, ev, cfg); err != nil {
+		return "", err
 	}
-	return true, e.opts.Store.Record(ctx, ev)
+	p.up++
+	p.res.Recorded = append(p.res.Recorded, ev)
+	return name, nil
 }
 
-func (e *Engine) catalog(ctx context.Context, now time.Time, res *Result) (catalog.Catalog, error) {
-	cat, err := catalog.Load(e.opts.CatalogPath)
+func (p *planner) record(ctx context.Context, ev state.Event) error {
+	last, ok, err := p.opts.Store.LastEventFor(ctx, ev.Work)
+	if err != nil {
+		return err
+	}
+	last.At = ev.At
+	if ev.Kind != KindConfigError {
+		last.Detail = ev.Detail
+	}
+	if ok && last == ev {
+		return nil
+	}
+	if err := p.opts.Store.Record(ctx, ev); err != nil {
+		return err
+	}
+	p.res.Recorded = append(p.res.Recorded, ev)
+	return nil
+}
+
+func (p *planner) catalog(ctx context.Context) (catalog.Catalog, error) {
+	cat, err := catalog.Load(p.opts.CatalogPath)
 	missing := errors.Is(err, fs.ErrNotExist)
 	if err != nil && !missing {
 		return catalog.Catalog{}, err
 	}
-	if !missing && now.Sub(cat.RefreshedAt) < catalogMaxAge {
+	if !missing && (p.now.Sub(cat.RefreshedAt) < catalogMaxAge || p.now.Sub(p.lastRefreshTried) < catalogRetryAfter) {
 		return cat, nil
 	}
-	if !missing && now.Sub(e.lastRefreshTried) < catalogRetryAfter {
-		return cat, nil
-	}
-	e.lastRefreshTried = now
-	fresh, err := catalog.Refresh(ctx, e.opts.CatalogPath, e.opts.Providers, now)
+	p.lastRefreshTried = p.now
+	fresh, err := catalog.Refresh(ctx, p.opts.CatalogPath, p.opts.Providers, p.now)
 	if err == nil {
 		return fresh, nil
 	}
 	if missing {
 		return catalog.Catalog{}, fmt.Errorf("no catalogue, and refreshing it failed: %w", err)
 	}
-	ev := state.Event{At: now, Kind: KindCatalogStale, Detail: fmt.Sprintf("refreshing the catalogue failed: %v; kept the one from %s", err, cat.RefreshedAt.Format(time.RFC3339))}
-	if err := e.opts.Store.Record(ctx, ev); err != nil {
+	ev := state.Event{At: p.now, Kind: KindCatalogStale, Detail: fmt.Sprintf(
+		"refreshing the catalogue failed: %v; kept the one from %s", err, cat.RefreshedAt.Format(time.RFC3339))}
+	if err := p.opts.Store.Record(ctx, ev); err != nil {
 		return catalog.Catalog{}, err
 	}
-	res.Recorded = append(res.Recorded, ev)
+	p.res.Recorded = append(p.res.Recorded, ev)
 	return cat, nil
 }
 
-// cheapest picks the cheapest type that fits, among the providers cfg has.
-func (e *Engine) cheapest(cat catalog.Catalog, cfg config.Config, r jobsystem.Requirements) (provider.MachineType, string, bool) {
+func (p *planner) cheapest(cfg config.Config, r jobsystem.Requirements) (provider.MachineType, string, bool) {
 	var best provider.MachineType
 	bestProvider := ""
-	for name, types := range cat.Providers {
-		if _, ok := cfg.Machine(name); !ok {
+	for name, types := range p.cat.Providers {
+		_, configured := cfg.Machine(name)
+		if _, open := p.providers[name]; !configured || !open {
 			continue
 		}
 		for _, t := range types {
-			if !e.fits(t, r) {
+			if !t.Available || !p.fits(t, r) {
 				continue
 			}
-			if bestProvider == "" || t.HourlyUSD < best.HourlyUSD || (t.HourlyUSD == best.HourlyUSD && name+t.Name < bestProvider+best.Name) {
+			cheaper := t.HourlyUSD < best.HourlyUSD
+			tie := t.HourlyUSD == best.HourlyUSD && name+t.Name < bestProvider+best.Name
+			if bestProvider == "" || cheaper || tie {
 				best, bestProvider = t, name
 			}
 		}
@@ -415,35 +373,40 @@ func (e *Engine) cheapest(cat catalog.Catalog, cfg config.Config, r jobsystem.Re
 }
 
 func (e *Engine) fits(t provider.MachineType, r jobsystem.Requirements) bool {
-	return t.Available &&
-		hasTraits(t.Traits, r.Traits) &&
-		e.opts.Jobs.Admits(r, t.MemoryMB, t.VCPU)
-}
-
-func hasTraits(have, want []string) bool {
-	for _, t := range want {
-		if !slices.Contains(have, t) {
+	for _, trait := range r.Traits {
+		if !slices.Contains(t.Traits, trait) {
 			return false
 		}
 	}
-	return true
+	return e.opts.Jobs.Admits(r, t.MemoryMB, t.VCPU)
 }
 
 func Needs(r jobsystem.Requirements) string {
-	s := fmt.Sprintf("%s, %s memory", cores(r.Cores), formatMB(r.MemoryMB))
+	cores := "1 core"
+	if r.Cores != 1 {
+		cores = fmt.Sprintf("%d cores", r.Cores)
+	}
+	s := fmt.Sprintf("%s, %.1f GB memory", cores, float64(r.MemoryMB)/1024)
 	if len(r.Traits) > 0 {
 		s += ", " + strings.Join(r.Traits, ", ")
 	}
 	return s
 }
 
-func cores(n int) string {
-	if n == 1 {
-		return "1 core"
+func (e *Engine) report(ctx context.Context, r state.Machine, kind, detail string) {
+	ev := state.Event{
+		At:       e.opts.Now(),
+		Kind:     kind,
+		Machine:  r.Name,
+		Provider: r.Provider,
+		Type:     r.Type,
+		Config:   r.Config,
+		Detail:   detail,
 	}
-	return fmt.Sprintf("%d cores", n)
-}
-
-func formatMB(mb int) string {
-	return fmt.Sprintf("%.1f GB", float64(mb)/1024)
+	if err := e.opts.Store.Record(ctx, ev); err != nil {
+		ev.Detail += fmt.Sprintf(" (not recorded: %v)", err)
+	}
+	if e.opts.Notify != nil {
+		e.opts.Notify(ev)
+	}
 }
