@@ -3,8 +3,6 @@ package provider
 import (
 	"context"
 	"errors"
-	"io"
-	"net/http"
 	"time"
 )
 
@@ -54,12 +52,6 @@ func (o Owner) Owns(m Machine) bool {
 		}
 	}
 	return true
-}
-
-type Setup struct {
-	Client *http.Client
-	Owner  Owner
-	Log    io.Writer
 }
 
 type Provider interface {

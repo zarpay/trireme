@@ -185,7 +185,7 @@ func TestCatalogRefresh(t *testing.T) {
 		},
 		{name: "signed out", config: "[providers.boat]\n", signedOut: true, cached: true, wantErr: "boat login"},
 		{name: "no config", wantErr: "add a [providers.<name>] section"},
-		{name: "unknown provider", config: "[providers.boot]\n", wantErr: "Trireme knows no provider boot; it knows boat"},
+		{name: "unknown provider", config: "[providers.boot]\n", wantErr: "providers.boot: Trireme knows only boat"},
 		{name: "no providers", config: "# empty\n", wantErr: "no providers"},
 		{name: "unknown setting", config: "[providers.boat]\norganisation = \"ZAR\"\n", wantErr: "unknown settings providers.boat.organisation"},
 	}

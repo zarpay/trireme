@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"maps"
 	"slices"
-	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -58,26 +57,19 @@ func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
 	return w.Flush()
 }
 
-var providerKinds = map[string]func(config.Account, provider.Setup) (provider.Provider, error){
-	"boat": boat.Open,
-}
-
 func openProviders(d deps, owner provider.Owner, log io.Writer) ([]provider.Provider, error) {
 	cfg, err := config.Default().Resolve("")
 	if err != nil {
 		return nil, err
 	}
-	setup := provider.Setup{Client: d.client, Owner: owner, Log: log}
-	accounts := cfg.Accounts()
-	providers := make([]provider.Provider, 0, len(accounts))
-	for _, name := range slices.Sorted(maps.Keys(accounts)) {
-		open, ok := providerKinds[name]
-		if !ok {
-			return nil, fmt.Errorf("providers.%s: Trireme knows no provider %s; it knows %s", name, name, strings.Join(slices.Sorted(maps.Keys(providerKinds)), ", "))
+	providers := []provider.Provider{}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Accounts())) {
+		if name != "boat" {
+			return nil, fmt.Errorf("providers.%s: Trireme knows only boat", name)
 		}
-		p, err := open(accounts[name], setup)
+		p, err := boat.Open(cfg.Accounts()[name], d.client, owner, log)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
+			return nil, fmt.Errorf("boat: %w", err)
 		}
 		providers = append(providers, p)
 	}

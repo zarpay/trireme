@@ -7,10 +7,10 @@ goreleaser = "2.20.6"
 postinstall = "hk install --mise"
 
 [tasks.fmt]
-run = "gofmt -w ."
+run = "gofmt -w cmd internal"
 
 [tasks."fmt:check"]
-run = 'test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }'
+run = 'test -z "$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }'
 
 [tasks.lint]
 run = "go vet ./..."

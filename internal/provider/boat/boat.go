@@ -51,7 +51,7 @@ type Provider struct {
 	forwards map[string]*forward
 }
 
-func Open(account config.Account, s provider.Setup) (provider.Provider, error) {
+func Open(account config.Account, client *http.Client, owner provider.Owner, log io.Writer) (*Provider, error) {
 	var a struct {
 		Org         string `toml:"org"`
 		Environment string `toml:"environment"`
@@ -67,9 +67,9 @@ func Open(account config.Account, s provider.Setup) (provider.Provider, error) {
 		Org:         a.Org,
 		Environment: a.Environment,
 		Token:       token,
-		Client:      s.Client,
-		Owner:       s.Owner,
-		Log:         s.Log,
+		Client:      client,
+		Owner:       owner,
+		Log:         log,
 	}), nil
 }
 
