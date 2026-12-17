@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -13,17 +14,24 @@ import (
 )
 
 const (
-	KindRetire    = "retire"
-	KindKept      = "kept"
-	KindVanished  = "vanished"
-	KindRemoved   = "removed"
-	KindLost      = "lost"
-	KindReconnect = "reconnect"
-	KindOffline   = "offline"
+	KindRetire          = "retire"
+	KindKept            = "kept"
+	KindVanished        = "vanished"
+	KindRemoved         = "removed"
+	KindLost            = "lost"
+	KindReconnect       = "reconnect"
+	KindOffline         = "offline"
+	KindKeepAliveFailed = "keep-alive-failed"
 
 	// The provider's forward restarts itself within about a minute of its
 	// tunnel dying, so a worker offline for longer needs more than that.
 	offlineAfter = 2 * time.Minute
+
+	// The provider stops a live machine at its TTL only once Trireme has
+	// not renewed it for this long, so a pass that stalls for a while does
+	// not stop a machine mid-job.
+	keepAliveFloor = 2 * time.Hour
+	keepAliveEvery = 5 * time.Minute
 )
 
 // reconcile compares the records with the provider and the job system,
@@ -35,19 +43,16 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, cfg config.Config
 	if err != nil {
 		return err
 	}
-	workers, err := e.opts.Jobs.Workers(ctx)
-	if err != nil {
-		return fmt.Errorf("reading workers: %w", err)
-	}
-	inJobs := map[string]jobsystem.Worker{}
-	for _, w := range workers {
-		inJobs[w.Name] = w
-	}
 	onRecord := map[string]bool{}
 	for _, r := range records {
 		onRecord[r.Name] = true
 	}
 
+	type lostMachine struct {
+		p provider.Provider
+		m provider.Machine
+	}
+	lost := []lostMachine{}
 	atProvider := map[string]map[string]provider.Machine{}
 	for _, p := range e.opts.Providers {
 		listed, err := p.List(ctx, e.labels())
@@ -61,10 +66,25 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, cfg config.Config
 			}
 			byID[m.ID] = m
 			if !onRecord[m.Name] {
-				e.retireLost(ctx, p, m, inJobs[m.Name])
+				lost = append(lost, lostMachine{p, m})
 			}
 		}
 		atProvider[p.Name()] = byID
+	}
+	// The job system is not needed to keep machines alive, so a job
+	// system that does not answer does not let the provider stop them.
+	e.keepAlive(ctx, now, cfg, records, atProvider)
+
+	workers, err := e.opts.Jobs.Workers(ctx)
+	if err != nil {
+		return fmt.Errorf("reading workers: %w", err)
+	}
+	inJobs := map[string]jobsystem.Worker{}
+	for _, w := range workers {
+		inJobs[w.Name] = w
+	}
+	for _, l := range lost {
+		e.retireLost(ctx, l.p, l.m, inJobs[l.m.Name])
 	}
 
 	idle := []state.Machine{}
@@ -77,7 +97,7 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, cfg config.Config
 		w, enlisted := inJobs[r.Name]
 		switch {
 		case !exists:
-			e.vanished(ctx, r, enlisted)
+			e.vanished(ctx, r, w, enlisted)
 		case !enlisted:
 			e.report(ctx, state.Event{At: now, Kind: KindRemoved, Machine: r.Name, Provider: r.Provider, Type: r.Type,
 				Detail: fmt.Sprintf("%s is no longer a worker in the job system, so it goes", r.Name)})
@@ -160,23 +180,54 @@ func (e *Engine) drain(ctx context.Context, now time.Time, cfg config.Config, r 
 	return true
 }
 
-// vanished drops a machine that was deleted at the provider by hand.
-func (e *Engine) vanished(ctx context.Context, r state.Machine, enlisted bool) {
-	ev := state.Event{At: e.opts.Now(), Kind: KindVanished, Machine: r.Name, Provider: r.Provider, Type: r.Type,
-		Detail: fmt.Sprintf("%s (%s) is gone at %s", r.Name, r.ProviderID, r.Provider)}
-	if p, err := e.provider(r.Provider); err == nil {
-		p.Disconnect(provider.Machine{ID: r.ProviderID, Name: r.Name})
+// vanished takes up a machine that the provider's listing missed, as one
+// deleted by hand or stopped at its TTL. A listing can miss a machine that
+// runs, so only the provider's answer by id drops it, and never while the
+// job system runs a job there.
+func (e *Engine) vanished(ctx context.Context, r state.Machine, w jobsystem.Worker, enlisted bool) {
+	p, err := e.provider(r.Provider)
+	if err != nil {
+		return
 	}
-	if enlisted {
-		if err := e.opts.Jobs.Retire(ctx, r.Name); err != nil {
-			ev.Detail += fmt.Sprintf("; removing it from the job system failed: %v", err)
+	m := provider.Machine{ID: r.ProviderID, Name: r.Name, Type: r.Type, Labels: e.labels()}
+	alive, err := p.Alive(ctx, m)
+	if err != nil || alive || (enlisted && w.RunningJobs > 0) {
+		return
+	}
+	e.report(ctx, state.Event{At: e.opts.Now(), Kind: KindVanished, Machine: r.Name, Provider: r.Provider, Type: r.Type,
+		Detail: fmt.Sprintf("%s (%s) is gone or stopped at %s", r.Name, r.ProviderID, r.Provider)})
+	delete(e.reconnected, r.Name)
+	e.discard(ctx, r, m)
+}
+
+// keepAlive moves the provider's stop of each live machine ahead, at most
+// every keepAliveEvery.
+func (e *Engine) keepAlive(ctx context.Context, now time.Time, cfg config.Config, records []state.Machine, atProvider map[string]map[string]provider.Machine) {
+	ttl := max(2*cfg.Machines.RetireIdleAfter, keepAliveFloor)
+	live := map[string]bool{}
+	for _, r := range records {
+		if r.State != state.MachineReady && r.State != state.MachineDraining {
+			continue
+		}
+		m, ok := atProvider[r.Provider][r.ProviderID]
+		if !ok {
+			continue
+		}
+		live[r.Name] = true
+		if last, ok := e.keptAlive[r.Name]; ok && now.Sub(last) < keepAliveEvery {
+			continue
+		}
+		p, err := e.provider(r.Provider)
+		if err != nil {
+			continue
+		}
+		e.keptAlive[r.Name] = now
+		if err := p.KeepAlive(ctx, m, ttl); err != nil {
+			e.report(ctx, state.Event{At: now, Kind: KindKeepAliveFailed, Machine: r.Name, Provider: r.Provider, Type: r.Type,
+				Detail: fmt.Sprintf("%v; trying again in %s", err, keepAliveEvery)})
 		}
 	}
-	if err := e.opts.Store.SetMachine(ctx, r.Name, state.MachineRetired, "", ev.At); err != nil {
-		ev.Detail += fmt.Sprintf("; recording that failed: %v", err)
-	}
-	delete(e.reconnected, r.Name)
-	e.report(ctx, ev)
+	maps.DeleteFunc(e.keptAlive, func(name string, _ time.Time) bool { return !live[name] })
 }
 
 // offline restarts the forward of a worker the job system lost, and

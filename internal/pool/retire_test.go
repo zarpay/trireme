@@ -265,3 +265,112 @@ func TestStart_RetiresAMachineLeftDraining(t *testing.T) {
 	}
 	w.gone("trireme-hans-d", "bx_d")
 }
+
+func TestReconcile_KeepsAMachineTheListingMissed(t *testing.T) {
+	tests := []struct {
+		name   string
+		breaks func(*fakeProvider)
+	}{
+		{"the provider says it runs", func(p *fakeProvider) { p.unlisted["bx_1"] = true }},
+		{"the provider does not answer", func(p *fakeProvider) {
+			p.unlisted["bx_1"] = true
+			p.aliveErr = errors.New("boat is down")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newLiveWorld(t, "")
+			name := w.ready()
+			tt.breaks(w.provider)
+			w.pass()
+
+			if ms := w.machines(); len(ms) != 1 || ms[0].State != state.MachineReady {
+				t.Errorf("machines = %+v, want it kept", ms)
+			}
+			if len(w.jobs.retired) != 0 || !w.jobs.worker(name) {
+				t.Errorf("retired %v from Takt, want it kept", w.jobs.retired)
+			}
+			if w.recorded(pool.KindVanished) {
+				t.Errorf("events = %v", w.kinds())
+			}
+		})
+	}
+}
+
+func TestReconcile_NeverCutsTheJobOfAVanishedMachine(t *testing.T) {
+	w := newLiveWorld(t, "")
+	name := w.ready()
+	w.jobs.set(name, func(wk *jobsystem.Worker) { wk.RunningJobs = 1 })
+	w.provider.vanish("bx_1")
+	w.pass()
+
+	if len(w.jobs.retired) != 0 {
+		t.Fatalf("retired %v from Takt while it ran a job", w.jobs.retired)
+	}
+	if ms := w.machines(); len(ms) != 1 {
+		t.Fatalf("machines = %+v, want the record kept", ms)
+	}
+
+	w.jobs.set(name, func(wk *jobsystem.Worker) { wk.RunningJobs = 0 })
+	w.pass()
+	w.gone(name, "bx_1")
+}
+
+func TestReconcile_DeletesAMachineStoppedAtTheProvider(t *testing.T) {
+	w := newLiveWorld(t, "")
+	name := w.ready()
+	w.provider.unlisted["bx_1"] = true
+	w.provider.stopped["bx_1"] = true
+	w.pass()
+
+	if !slices.Equal(w.provider.deleted, []string{"bx_1"}) {
+		t.Errorf("deleted = %v, want the stopped machine's disk deleted", w.provider.deleted)
+	}
+	w.gone(name, "bx_1")
+}
+
+func TestReconcile_KeepsTheProvidersStopAheadOfLiveMachines(t *testing.T) {
+	tests := []struct {
+		name   string
+		config string
+		ttl    string
+	}{
+		{"the floor", "[machines]\nretire_idle_after = \"30m\"\n", "2h0m0s"},
+		{"twice retire_idle_after", "[machines]\nretire_idle_after = \"3h\"\n", "6h0m0s"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newLiveWorld(t, tt.config)
+			name := w.ready()
+			w.jobs.set(name, func(wk *jobsystem.Worker) { wk.RunningJobs = 1 })
+			w.pass()
+			if got := w.provider.kept(); !slices.Equal(got, []string{"bx_1 " + tt.ttl}) {
+				t.Fatalf("kept alive = %v, want bx_1 for %s", got, tt.ttl)
+			}
+
+			w.advance(time.Minute)
+			w.pass()
+			if got := len(w.provider.kept()); got != 1 {
+				t.Errorf("kept alive %d times within a minute, want once", got)
+			}
+
+			for range 30 {
+				w.advance(5 * time.Minute)
+				w.pass()
+			}
+			if got := len(w.provider.kept()); got != 31 {
+				t.Errorf("kept alive %d times in 150 minutes, want every 5 minutes", got)
+			}
+		})
+	}
+}
+
+func TestReconcile_ReportsAFailedKeepAlive(t *testing.T) {
+	w := newLiveWorld(t, "")
+	w.provider.keepAliveErr = errors.New("boat is down")
+	w.ready()
+	w.pass()
+	if !w.recorded(pool.KindKeepAliveFailed) {
+		t.Errorf("events = %v", w.kinds())
+	}
+}

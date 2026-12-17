@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/zarpay/trireme/internal/jobsystem"
 	"github.com/zarpay/trireme/internal/jobsystem/takt"
@@ -144,10 +145,20 @@ type fakeProvider struct {
 	disconnected   []string
 	deleted        []string
 	refusedDeletes []string
+	// unlisted machines run but List misses them, as a page of a listing
+	// can.
+	unlisted map[string]bool
+	// stopped machines exist but run no more, as one Boat stopped at its
+	// TTL.
+	stopped  map[string]bool
+	aliveErr error
+	// keptAlive holds each KeepAlive as "id ttl".
+	keptAlive    []string
+	keepAliveErr error
 }
 
 func newFakeProvider() *fakeProvider {
-	return &fakeProvider{types: boatTypes, machines: map[string]provider.Machine{}}
+	return &fakeProvider{types: boatTypes, machines: map[string]provider.Machine{}, unlisted: map[string]bool{}, stopped: map[string]bool{}}
 }
 
 func (f *fakeProvider) Name() string { return "boat" }
@@ -185,7 +196,7 @@ func (f *fakeProvider) List(_ context.Context, labels map[string]string) ([]prov
 	defer f.mu.Unlock()
 	out := []provider.Machine{}
 	for _, m := range f.machines {
-		match := true
+		match := !f.unlisted[m.ID]
 		for k, v := range labels {
 			if m.Labels[k] != v {
 				match = false
@@ -196,6 +207,29 @@ func (f *fakeProvider) List(_ context.Context, labels map[string]string) ([]prov
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeProvider) Alive(_ context.Context, m provider.Machine) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.aliveErr != nil {
+		return false, f.aliveErr
+	}
+	_, exists := f.machines[m.ID]
+	return exists && !f.stopped[m.ID], nil
+}
+
+func (f *fakeProvider) KeepAlive(_ context.Context, m provider.Machine, ttl time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keptAlive = append(f.keptAlive, fmt.Sprintf("%s %s", m.ID, ttl))
+	return f.keepAliveErr
+}
+
+func (f *fakeProvider) kept() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.keptAlive)
 }
 
 func (f *fakeProvider) HasName(_ context.Context, name string) (bool, error) {

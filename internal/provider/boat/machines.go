@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -73,6 +75,15 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (provider.Mac
 	m := created.Sandbox.machine()
 	if m.ID == "" {
 		return m, fmt.Errorf("creating %s: Boat answered no sandbox id", spec.Name)
+	}
+	if missing := missingLabels(m.Labels, spec.Labels); len(missing) > 0 {
+		err := fmt.Errorf("creating %s: Boat's sandbox %s lacks the labels %s, so Trireme could not tell it is its own", spec.Name, m.ID, strings.Join(missing, ", "))
+		// Only the create's answer ties this id to this launch, so it is
+		// deleted here, without the label check that Delete makes.
+		if delErr := p.deleteSandbox(ctx, m); delErr != nil {
+			return m, errors.Join(err, delErr)
+		}
+		return provider.Machine{}, err
 	}
 	if err := p.waitReady(ctx, m); err != nil {
 		return m, err
@@ -168,6 +179,42 @@ func (p *Provider) list(ctx context.Context, q url.Values) ([]provider.Machine, 
 	}
 }
 
+func missingLabels(have, want map[string]string) []string {
+	missing := []string{}
+	for _, k := range slices.Sorted(maps.Keys(want)) {
+		if v, ok := have[k]; !ok || v != want[k] {
+			missing = append(missing, k+"="+want[k])
+		}
+	}
+	return missing
+}
+
+// stopped are the states of a sandbox that no longer runs: Boat stops a
+// sandbox at its TTL and reports it archived, and a create that got no
+// machine ends cancelled.
+var stopped = []string{"archiving", "archived", "error", "cancelled"}
+
+func (p *Provider) Alive(ctx context.Context, m provider.Machine) (bool, error) {
+	s, err := p.sandbox(ctx, m.ID)
+	var se *statusError
+	if errors.As(err, &se) && se.code == http.StatusNotFound {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("looking up %s (%s): %w", m.Name, m.ID, err)
+	}
+	return !slices.Contains(stopped, s.State), nil
+}
+
+// KeepAlive sets Boat's TTL, which counts from the PATCH.
+func (p *Provider) KeepAlive(ctx context.Context, m provider.Machine, ttl time.Duration) error {
+	body := map[string]any{"ttlSeconds": int(ttl.Seconds())}
+	if err := p.call(ctx, http.MethodPatch, "/sandboxes/"+m.ID, nil, body, nil, nil); err != nil {
+		return fmt.Errorf("extending the TTL of %s (%s): %w", m.Name, m.ID, err)
+	}
+	return nil
+}
+
 // Delete checks the labels on Boat's own record, not the caller's copy, so
 // that a wrong id never deletes someone else's machine.
 func (p *Provider) Delete(ctx context.Context, m provider.Machine) error {
@@ -182,6 +229,10 @@ func (p *Provider) Delete(ctx context.Context, m provider.Machine) error {
 	if !p.opts.Owner.Owns(s.machine()) {
 		return fmt.Errorf("deleting %s (%s): %w", m.Name, m.ID, provider.ErrNotOwned)
 	}
+	return p.deleteSandbox(ctx, m)
+}
+
+func (p *Provider) deleteSandbox(ctx context.Context, m provider.Machine) error {
 	header := http.Header{"X-Ascii-Confirm-Delete": {m.ID}}
 	if err := p.call(ctx, http.MethodDelete, "/sandboxes/"+m.ID, nil, nil, header, nil); err != nil {
 		return fmt.Errorf("deleting %s (%s): %w", m.Name, m.ID, err)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 )
 
 const (
@@ -83,6 +84,13 @@ type Provider interface {
 	// error, a Machine with an ID is one that exists and must be deleted.
 	Launch(ctx context.Context, spec Spec) (Machine, error)
 	List(ctx context.Context, labels map[string]string) ([]Machine, error)
+	// Alive asks the provider about m by its id. False means the machine
+	// is gone or stopped for good; a listing can miss a machine that runs.
+	Alive(ctx context.Context, m Machine) (bool, error)
+	// KeepAlive moves the time at which the provider stops m on its own to
+	// ttl from now. That stop is the safety net for a machine whose
+	// Trireme died, so it must not come while Trireme still runs.
+	KeepAlive(ctx context.Context, m Machine, ttl time.Duration) error
 	HasName(ctx context.Context, name string) (bool, error)
 	// Delete leaves the forward that Connect started: Disconnect stops it.
 	Delete(ctx context.Context, m Machine) error

@@ -70,6 +70,8 @@ type Engine struct {
 	inFlight sync.WaitGroup
 	// reconnected holds when each offline machine's forward was restarted.
 	reconnected map[string]time.Time
+	// keptAlive holds when each live machine's stop was last moved ahead.
+	keptAlive map[string]time.Time
 }
 
 type Result struct {
@@ -84,7 +86,7 @@ func New(opts Options) *Engine {
 	if opts.JoinTimeout == 0 {
 		opts.JoinTimeout = defaultJoinTimeout
 	}
-	return &Engine{opts: opts, base: context.Background(), reconnected: map[string]time.Time{}}
+	return &Engine{opts: opts, base: context.Background(), reconnected: map[string]time.Time{}, keptAlive: map[string]time.Time{}}
 }
 
 // Start records the start and takes up the machines an earlier run left:
