@@ -73,8 +73,8 @@ func TestLaunch_DeletesASandboxThatLacksItsLabels(t *testing.T) {
 
 	m, err := p.Launch(context.Background(), provider.Spec{Type: "small", Name: "trireme-hans-x", Labels: me.Labels()})
 
-	if err == nil || !strings.Contains(err.Error(), "trireme.instance=i1") {
-		t.Errorf("error = %v, want it to name the missing labels", err)
+	if err == nil || !strings.Contains(err.Error(), "trireme.instance:i1") {
+		t.Errorf("error = %v, want it to name the labels it needs", err)
 	}
 	if m.ID != "" {
 		t.Errorf("machine = %+v, want none left to delete", m)

@@ -79,14 +79,21 @@ func (a Account) Decode(into any) error {
 	if err != nil {
 		return fmt.Errorf("providers.%s: %w", a.provider, err)
 	}
-	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
-		keys := make([]string, 0, len(undecoded))
-		for _, k := range undecoded {
-			keys = append(keys, "providers."+a.provider+"."+k.String())
-		}
-		return fmt.Errorf("unknown settings %s", strings.Join(keys, ", "))
+	return unknown(meta, "providers."+a.provider+".")
+}
+
+// unknown names the settings in meta that no field took, each after
+// prefix.
+func unknown(meta toml.MetaData, prefix string) error {
+	undecoded := meta.Undecoded()
+	if len(undecoded) == 0 {
+		return nil
 	}
-	return nil
+	keys := make([]string, 0, len(undecoded))
+	for _, k := range undecoded {
+		keys = append(keys, prefix+k.String())
+	}
+	return fmt.Errorf("unknown settings %s", strings.Join(keys, ", "))
 }
 
 // Machine gives the machine config of a provider, if this config has it.
@@ -240,12 +247,8 @@ func (c *Config) mergeFile(path string, project bool, env map[string]string) err
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
-	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
-		keys := make([]string, 0, len(undecoded))
-		for _, k := range undecoded {
-			keys = append(keys, k.String())
-		}
-		return fmt.Errorf("reading %s: unknown settings %s", path, strings.Join(keys, ", "))
+	if err := unknown(meta, ""); err != nil {
+		return fmt.Errorf("reading %s: %w", path, err)
 	}
 	l := layer{Providers: map[string]*providerLayer{}, Machines: file.Machines}
 	for _, name := range slices.Sorted(maps.Keys(file.Providers)) {

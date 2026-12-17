@@ -197,7 +197,11 @@ func (p *Provider) limits(ctx context.Context) (limits, error) {
 }
 
 func (p *Provider) sizes(ctx context.Context) (map[string]size, error) {
-	body, err := p.get(ctx, sizesURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sizesURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	body, err := p.send(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", sizesURL, err)
 	}
@@ -206,14 +210,6 @@ func (p *Provider) sizes(ctx context.Context) (map[string]size, error) {
 		return nil, fmt.Errorf("%s: %w", sizesURL, err)
 	}
 	return sizes, nil
-}
-
-func (p *Provider) get(ctx context.Context, u string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	return p.send(req)
 }
 
 type statusError struct {

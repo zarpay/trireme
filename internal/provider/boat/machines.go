@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -76,8 +75,8 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (provider.Mac
 	if m.ID == "" {
 		return m, fmt.Errorf("creating %s: Boat answered no sandbox id", spec.Name)
 	}
-	if missing := missingLabels(m.Labels, spec.Labels); len(missing) > 0 {
-		err := fmt.Errorf("creating %s: Boat's sandbox %s lacks the labels %s, so Trireme could not tell it is its own", spec.Name, m.ID, strings.Join(missing, ", "))
+	if !p.opts.Owner.Owns(m) {
+		err := fmt.Errorf("creating %s: Boat's sandbox %s lacks the labels %v, so Trireme could not tell it is its own", spec.Name, m.ID, spec.Labels)
 		// Only the create's answer ties this id to this launch, so it is
 		// deleted here, without the label check that Delete makes.
 		if delErr := p.deleteSandbox(ctx, m); delErr != nil {
@@ -177,16 +176,6 @@ func (p *Provider) list(ctx context.Context, q url.Values) ([]provider.Machine, 
 		}
 		q.Set("cursor", *page.PageInfo.NextCursor)
 	}
-}
-
-func missingLabels(have, want map[string]string) []string {
-	missing := []string{}
-	for _, k := range slices.Sorted(maps.Keys(want)) {
-		if v, ok := have[k]; !ok || v != want[k] {
-			missing = append(missing, k+"="+want[k])
-		}
-	}
-	return missing
 }
 
 // stopped are the states of a sandbox that no longer runs: Boat stops a
