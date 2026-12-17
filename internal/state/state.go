@@ -131,6 +131,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("preparing %s: %w", path, err)
 	}
+	if err := checkColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("%s was made by an unreleased build of Trireme (%w); delete it and start again", path, err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -149,6 +153,22 @@ func prepare(db *sql.DB) error {
 		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
 			return fmt.Errorf("migration %d: %w", i+1, err)
 		}
+	}
+	return nil
+}
+
+// checkColumns refuses a database whose tables lack a column this build
+// reads, as one from a build before the first release can.
+func checkColumns(db *sql.DB) error {
+	for _, q := range []string{
+		`SELECT name, provider, type, provider_id, config, state, created_at, updated_at, busy_at, failed_at FROM machines LIMIT 0`,
+		`SELECT at, kind, work, machine, provider, type, config, detail FROM events LIMIT 0`,
+	} {
+		rows, err := db.Query(q)
+		if err != nil {
+			return err
+		}
+		rows.Close()
 	}
 	return nil
 }
