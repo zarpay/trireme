@@ -54,6 +54,9 @@ type Options struct {
 	Host string
 	// Rand gives {{rand}} in machine names. Nil means a random suffix.
 	Rand func() string
+	// JoinTimeout bounds the join of a machine to the job system. Zero
+	// means 5 minutes.
+	JoinTimeout time.Duration
 	// Notify hears of the events that happen between passes, such as a
 	// machine that joined or failed. It may be called from several
 	// goroutines at once.
@@ -78,6 +81,9 @@ type Result struct {
 func New(opts Options) *Engine {
 	if opts.Rand == nil {
 		opts.Rand = randomSuffix
+	}
+	if opts.JoinTimeout == 0 {
+		opts.JoinTimeout = defaultJoinTimeout
 	}
 	return &Engine{opts: opts, base: context.Background(), reconnected: map[string]time.Time{}}
 }
@@ -133,7 +139,7 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	launcher := &launcher{engine: e, now: now}
+	launcher := &launcher{engine: e, now: now, provisionTimeout: base.Machines.ProvisionTimeout}
 	configs := map[string]configResult{}
 
 	slices.SortStableFunc(work, func(a, b jobsystem.Work) int {
@@ -196,10 +202,10 @@ func (e *Engine) Pass(ctx context.Context) (Result, error) {
 			event.Kind, event.Provider, event.Type = KindBackoff, prov, t.Name
 			event.Detail = fmt.Sprintf("needs %s; %s; %s %s failed and is not tried again before %s", needs, noRoom, prov, t.Name, until.Local().Format("15:04:05"))
 			waiting.Outcome = fmt.Sprintf("waits: %s %s failed, next try at %s", prov, t.Name, until.Local().Format("15:04:05"))
-		case poolSize+planned >= cfg.Machines.Max:
+		case poolSize+planned >= base.Machines.Max:
 			event.Kind, event.Provider, event.Type = KindPoolFull, prov, t.Name
-			event.Detail = fmt.Sprintf("needs %s; %s; %s %s would fit, but the pool is full at machines.max = %d", needs, noRoom, prov, t.Name, cfg.Machines.Max)
-			waiting.Outcome = fmt.Sprintf("waits: the pool is full (machines.max = %d)", cfg.Machines.Max)
+			event.Detail = fmt.Sprintf("needs %s; %s; %s %s would fit, but the pool is full at machines.max = %d", needs, noRoom, prov, t.Name, base.Machines.Max)
+			waiting.Outcome = fmt.Sprintf("waits: the pool is full (machines.max = %d)", base.Machines.Max)
 		default:
 			event.Kind, event.Provider, event.Type = KindPlanLaunch, prov, t.Name
 			event.Detail = fmt.Sprintf("needs %s; %s; %s %s is the cheapest type that fits, at $%.3f/h", needs, noRoom, prov, t.Name, t.HourlyUSD)

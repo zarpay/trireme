@@ -133,7 +133,10 @@ type fakeProvider struct {
 	createThenFail bool
 	// failScript makes a script that contains it fail, after it printed
 	// "provisioning failed".
-	failScript     string
+	failScript string
+	// hangScript makes a script that contains it run until its context
+	// ends, as a script stuck on the network does.
+	hangScript     string
 	ran            []string
 	launches       []provider.Spec
 	connectErr     error
@@ -225,10 +228,16 @@ func (f *fakeProvider) Delete(_ context.Context, m provider.Machine) error {
 }
 
 // Run notes each script as "machine: script".
-func (f *fakeProvider) Run(_ context.Context, m provider.Machine, script string) ([]byte, error) {
+func (f *fakeProvider) Run(ctx context.Context, m provider.Machine, script string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ran = append(f.ran, m.Name+": "+script)
+	if f.hangScript != "" && strings.Contains(script, f.hangScript) {
+		f.mu.Unlock()
+		<-ctx.Done()
+		f.mu.Lock()
+		return []byte("still running\n"), ctx.Err()
+	}
 	if f.failScript != "" && strings.Contains(script, f.failScript) {
 		return []byte("provisioning failed\n"), errors.New("exit status 1")
 	}

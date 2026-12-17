@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	DefaultMaxMachines     = 3
-	DefaultName            = "trireme-{{user}}-{{rand}}"
-	DefaultRetireIdleAfter = time.Hour
+	DefaultMaxMachines      = 3
+	DefaultName             = "trireme-{{user}}-{{rand}}"
+	DefaultRetireIdleAfter  = time.Hour
+	DefaultProvisionTimeout = 15 * time.Minute
 
 	SystemPath  = "/etc/trireme/config.toml"
 	ProjectFile = "trireme.toml"
@@ -39,6 +40,9 @@ type Machines struct {
 	Min             int
 	Name            string
 	RetireIdleAfter time.Duration
+	// ProvisionTimeout bounds the provisioning script, so that a script
+	// that hangs does not hold a billed machine.
+	ProvisionTimeout time.Duration
 }
 
 type providerConfig struct {
@@ -146,7 +150,7 @@ func Default() Layers {
 // readable workDir, only the system, user and environment layers count.
 func (l Layers) Resolve(workDir string) (Config, error) {
 	c := Config{
-		Machines:  Machines{Max: DefaultMaxMachines, Name: DefaultName, RetireIdleAfter: DefaultRetireIdleAfter},
+		Machines:  Machines{Max: DefaultMaxMachines, Name: DefaultName, RetireIdleAfter: DefaultRetireIdleAfter, ProvisionTimeout: DefaultProvisionTimeout},
 		providers: map[string]*providerConfig{},
 	}
 	env := environment(l.Env)
@@ -180,10 +184,11 @@ type layer struct {
 }
 
 type machinesLayer struct {
-	Max             *int           `toml:"max"`
-	Min             *int           `toml:"min"`
-	Name            *string        `toml:"name"`
-	RetireIdleAfter *time.Duration `toml:"retire_idle_after"`
+	Max              *int           `toml:"max"`
+	Min              *int           `toml:"min"`
+	Name             *string        `toml:"name"`
+	RetireIdleAfter  *time.Duration `toml:"retire_idle_after"`
+	ProvisionTimeout *time.Duration `toml:"provision_timeout"`
 }
 
 type providerLayer struct {
@@ -278,8 +283,9 @@ func (l layer) projectOnly(path string) error {
 			return fmt.Errorf("reading %s: a project sets only image and provision of a provider: set %s in the user config or TRIREME_* variables", path, strings.Join(keys, ", "))
 		}
 	}
-	if l.Machines.Min != nil || l.Machines.RetireIdleAfter != nil {
-		return fmt.Errorf("reading %s: machines.min and retire_idle_after are for the whole pool: set them in the user config or TRIREME_* variables, not in a project", path)
+	m := l.Machines
+	if m.Max != nil || m.Min != nil || m.RetireIdleAfter != nil || m.ProvisionTimeout != nil {
+		return fmt.Errorf("reading %s: machines.max, min, retire_idle_after and provision_timeout are for the whole pool: set them in the user config or TRIREME_* variables, not in a project", path)
 	}
 	return nil
 }
@@ -289,6 +295,7 @@ func (c *Config) merge(l layer) {
 	set(&c.Machines.Min, l.Machines.Min)
 	set(&c.Machines.Name, l.Machines.Name)
 	set(&c.Machines.RetireIdleAfter, l.Machines.RetireIdleAfter)
+	set(&c.Machines.ProvisionTimeout, l.Machines.ProvisionTimeout)
 	for name, p := range l.Providers {
 		dst, ok := c.providers[name]
 		if !ok {
@@ -433,6 +440,14 @@ var envKeys = map[string]func(*layer, string) error{
 		l.Machines.RetireIdleAfter = &d
 		return nil
 	},
+	"TRIREME_MACHINES_PROVISION_TIMEOUT": func(l *layer, v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("TRIREME_MACHINES_PROVISION_TIMEOUT is %q, it must be a duration such as 15m", v)
+		}
+		l.Machines.ProvisionTimeout = &d
+		return nil
+	},
 	"TRIREME_MACHINES_NAME": func(l *layer, v string) error { l.Machines.Name = &v; return nil },
 }
 
@@ -477,6 +492,9 @@ func (l layer) validate(source string) error {
 	}
 	if l.Machines.RetireIdleAfter != nil && *l.Machines.RetireIdleAfter <= 0 {
 		return fmt.Errorf("reading %s: machines.retire_idle_after is %s, it must be more than 0, such as \"60m\"", source, *l.Machines.RetireIdleAfter)
+	}
+	if l.Machines.ProvisionTimeout != nil && *l.Machines.ProvisionTimeout <= 0 {
+		return fmt.Errorf("reading %s: machines.provision_timeout is %s, it must be more than 0, such as \"15m\"", source, *l.Machines.ProvisionTimeout)
 	}
 	return nil
 }

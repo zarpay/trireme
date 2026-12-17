@@ -28,6 +28,11 @@ const (
 	// that the work gets no second machine.
 	settleAfterEnlist = 30 * time.Second
 
+	// Takt's join line and its wait for the worker take under a minute.
+	defaultJoinTimeout = 5 * time.Minute
+	// A provider gets a machine ready in a few minutes.
+	launchTimeout = 15 * time.Minute
+
 	cleanupTimeout   = 2 * time.Minute
 	retryDeleteAfter = time.Minute
 	nameTries        = 5
@@ -101,11 +106,12 @@ func (e *nameRefusedError) Error() string { return e.reason }
 
 // launcher starts the launches of one pass.
 type launcher struct {
-	engine   *Engine
-	now      time.Time
-	workers  []jobsystem.Worker
-	loaded   bool
-	reserved []string
+	engine           *Engine
+	now              time.Time
+	provisionTimeout time.Duration
+	workers          []jobsystem.Worker
+	loaded           bool
+	reserved         []string
 }
 
 func (l *launcher) name(ctx context.Context, cfg config.Config, prov, typ string) (string, error) {
@@ -211,14 +217,14 @@ func (l *launcher) start(ctx context.Context, ev state.Event, machine config.Mac
 	e.inFlight.Add(1)
 	go func() {
 		defer e.inFlight.Done()
-		e.launch(rec, machine)
+		e.launch(rec, machine, l.provisionTimeout)
 	}()
 	return nil
 }
 
 // launch takes a machine from launch through provisioning to enlisted. On
 // any failure it deletes the machine at once.
-func (e *Engine) launch(rec state.Machine, machine config.Machine) {
+func (e *Engine) launch(rec state.Machine, machine config.Machine, provisionTimeout time.Duration) {
 	ctx := e.base
 	p, err := e.provider(rec.Provider)
 	if err != nil {
@@ -226,7 +232,9 @@ func (e *Engine) launch(rec state.Machine, machine config.Machine) {
 		return
 	}
 	started := e.opts.Now()
-	m, err := p.Launch(ctx, provider.Spec{Type: rec.Type, Name: rec.Name, Image: machine.Image, Labels: e.labels()})
+	launchCtx, cancel := context.WithTimeout(ctx, launchTimeout)
+	m, err := p.Launch(launchCtx, provider.Spec{Type: rec.Type, Name: rec.Name, Image: machine.Image, Labels: e.labels()})
+	cancel()
 	if err != nil {
 		e.fail(rec, m, "launch", err)
 		return
@@ -239,7 +247,7 @@ func (e *Engine) launch(rec state.Machine, machine config.Machine) {
 		e.fail(rec, m, "connect", err)
 		return
 	}
-	if err := e.provision(ctx, p, m, rec, machine.Provision); err != nil {
+	if err := e.provision(ctx, p, m, rec, machine.Provision, provisionTimeout); err != nil {
 		e.fail(rec, m, "provision", err)
 		return
 	}
@@ -248,7 +256,7 @@ func (e *Engine) launch(rec state.Machine, machine config.Machine) {
 		return
 	}
 	shell := func(ctx context.Context, script string) ([]byte, error) { return p.Run(ctx, m, script) }
-	if err := e.opts.Jobs.Enlist(ctx, rec.Name, shell); err != nil {
+	if err := e.enlist(ctx, rec.Name, shell); err != nil {
 		e.fail(rec, m, "enlist", err)
 		return
 	}
@@ -263,14 +271,29 @@ func (e *Engine) launch(rec state.Machine, machine config.Machine) {
 	})
 }
 
+func (e *Engine) enlist(ctx context.Context, name string, shell jobsystem.Shell) error {
+	ctx, cancel := context.WithTimeout(ctx, e.opts.JoinTimeout)
+	defer cancel()
+	err := e.opts.Jobs.Enlist(ctx, name, shell)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("the join did not finish within %s: %w", e.opts.JoinTimeout, err)
+	}
+	return err
+}
+
 // provision runs the provisioning script on the machine and keeps what it
 // printed, so that a failed script can be read after its machine is gone.
-func (e *Engine) provision(ctx context.Context, p provider.Provider, m provider.Machine, rec state.Machine, script string) error {
+func (e *Engine) provision(ctx context.Context, p provider.Provider, m provider.Machine, rec state.Machine, script string, timeout time.Duration) error {
 	if strings.TrimSpace(script) == "" {
 		return nil
 	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	started := e.opts.Now()
-	out, runErr := p.Run(ctx, m, script)
+	out, runErr := p.Run(runCtx, m, script)
+	if runErr != nil && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		runErr = fmt.Errorf("the script did not finish within machines.provision_timeout = %s: %w", timeout, runErr)
+	}
 	log := state.ProvisionLog{Machine: rec.Name, StartedAt: started, EndedAt: e.opts.Now(), Output: out}
 	if runErr != nil {
 		log.Error = runErr.Error()

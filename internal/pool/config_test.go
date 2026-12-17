@@ -178,13 +178,12 @@ func TestConfig_VariablesOverrideMachinesMax(t *testing.T) {
 		env  []string
 		want string
 	}{
-		{"the project's limit", nil, "waits: the pool is full (machines.max = 0)"},
+		{"the user's limit", nil, "waits: the pool is full (machines.max = 0)"},
 		{"TRIREME_MACHINES_MAX over it", []string{"TRIREME_MACHINES_MAX=1"}, "launch boat small"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, "")
-			w.write("p/trireme.toml", "[machines]\nmax = 0\n")
+			w := newWorld(t, "[machines]\nmax = 0\n")
 			w.env = tt.env
 			w.waitFrom("job", w.folder("p"))
 			res := w.pass()
@@ -193,6 +192,19 @@ func TestConfig_VariablesOverrideMachinesMax(t *testing.T) {
 				t.Errorf("outcome = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestConfig_AProjectCannotLiftMachinesMax(t *testing.T) {
+	w := newLiveWorld(t, "[machines]\nmax = 1\n")
+	w.write("p/trireme.toml", "[machines]\nmax = 10\n")
+	for _, id := range []string{"a", "b", "c"} {
+		w.waitFrom(id, w.folder("p"))
+	}
+	w.settle()
+
+	if got := len(w.provider.launched()); got > 1 {
+		t.Errorf("launches = %d, want at most the user's machines.max = 1", got)
 	}
 }
 
@@ -314,13 +326,65 @@ func TestProvision_FailureDeletesTheMachineAndBacksOffItsConfig(t *testing.T) {
 	}
 }
 
-func TestConfig_PoolSettingsStayOutOfProjects(t *testing.T) {
-	w := newLiveWorld(t, "")
-	file := w.write("p/trireme.toml", "[machines]\nretire_idle_after = \"1m\"\n")
-	w.waitFrom("job", w.folder("p"))
-	res := w.settle()
+func TestLaunch_AStageThatHangsFailsAtItsDeadline(t *testing.T) {
+	tests := []struct {
+		name   string
+		config string
+		hang   string
+		stage  string
+	}{
+		{"the provisioning script", "[machines]\nprovision_timeout = \"50ms\"\n[providers.boat]\nprovision = \"wait-for-network\"\n", "wait-for-network", "provision"},
+		{"the join line", "[providers.boat]\n", "join", "enlist"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newLiveWorld(t, "")
+			w.write("config.toml", tt.config)
+			w.joinTimeout = 50 * time.Millisecond
+			w.restart()
+			w.provider.hangScript = tt.hang
+			w.wait("job", 1, 2048)
+			w.settle()
 
-	if got := res.Pass.Waiting[0].Outcome; !strings.Contains(got, file) || !strings.Contains(got, "for the whole pool") {
-		t.Errorf("outcome = %q, want it to name %s", got, file)
+			if !slices.Equal(w.provider.deleted, []string{"bx_1"}) {
+				t.Errorf("deleted = %v, want the machine whose %s hung", w.provider.deleted, tt.stage)
+			}
+			found := false
+			for _, ev := range w.decisions() {
+				if ev.Kind == pool.KindFailed && strings.Contains(ev.Detail, tt.stage+" of trireme-hans-r1 failed") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("no %s failure among %v", tt.stage, w.kinds())
+			}
+			if tt.stage == "provision" {
+				if l := w.provisionLog("trireme-hans-r1"); !strings.Contains(l.Error, "provision_timeout = 50ms") || string(l.Output) != "still running\n" {
+					t.Errorf("log = %+v, want the timeout and the output so far", l)
+				}
+			}
+			w.advance(10 * time.Second)
+			if got := w.pass().Pass.Waiting[0].Outcome; !strings.HasPrefix(got, "waits: boat small failed") {
+				t.Errorf("outcome = %q, want a backoff", got)
+			}
+		})
+	}
+}
+
+func TestConfig_PoolSettingsStayOutOfProjects(t *testing.T) {
+	for _, setting := range []string{"max = 10", "min = 1", "retire_idle_after = \"1m\"", "provision_timeout = \"1h\""} {
+		t.Run(setting, func(t *testing.T) {
+			w := newLiveWorld(t, "")
+			file := w.write("p/trireme.toml", "[machines]\n"+setting+"\n")
+			w.waitFrom("job", w.folder("p"))
+			res := w.settle()
+
+			if got := res.Pass.Waiting[0].Outcome; !strings.Contains(got, file) || !strings.Contains(got, "for the whole pool") {
+				t.Errorf("outcome = %q, want it to name %s", got, file)
+			}
+			if launched := w.provider.launched(); len(launched) != 0 {
+				t.Errorf("launches = %+v, want none", launched)
+			}
+		})
 	}
 }
