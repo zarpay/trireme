@@ -104,7 +104,10 @@ func abandoned(ctx context.Context, store *state.Store, out io.Writer) error {
 }
 
 func openState() (*state.Store, bool, error) {
-	path := config.StatePath("trireme.db")
+	path, err := config.StatePath("trireme.db")
+	if err != nil {
+		return nil, false, err
+	}
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}

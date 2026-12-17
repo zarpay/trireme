@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -51,16 +52,15 @@ func (e *Engine) tend(ctx context.Context, now time.Time) error {
 func (e *Engine) keepAlive(ctx context.Context, now time.Time, records []state.Machine) {
 	ttl := max(2*e.lastGood.Machines.RetireIdleAfter, keepAliveFloor)
 	for _, r := range records {
-		p, ok := e.providers[r.Provider]
 		live := r.State == state.MachineReady || r.State == state.MachineDraining || r.State == state.MachineFailed
-		if !ok || !live || r.ProviderID == "" || now.Sub(e.keptAlive[r.Name]) < keepAliveEvery {
+		if !live || r.ProviderID == "" || now.Sub(e.keptAlive[r.Name]) < keepAliveEvery {
 			continue
 		}
 		if r.State == state.MachineFailed && (now.Sub(r.FailedAt) >= abandonAfter || !e.mayRunJob(ctx, r.Name)) {
 			continue
 		}
 		e.keptAlive[r.Name] = now
-		if err := p.KeepAlive(ctx, machineOf(r), ttl); err != nil {
+		if err := e.opts.Provider.KeepAlive(ctx, machineOf(r), ttl); err != nil {
 			e.report(ctx, r, KindKeepAliveFailed, fmt.Sprintf("%v; trying again in %s", err, keepAliveEvery))
 		}
 	}
@@ -95,28 +95,20 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, records []state.M
 	for _, w := range workers {
 		inJobs[w.Name] = w
 	}
-	listed := map[string]map[string]provider.Machine{}
-	for _, p := range e.opts.Providers {
-		byID, err := e.owned(ctx, p)
-		if err != nil {
-			return err
+	byID, err := e.owned(ctx)
+	if err != nil {
+		return err
+	}
+	for _, m := range byID {
+		if !onRecord[m.Name] {
+			lost := state.Machine{Name: m.Name, Provider: e.opts.Provider.Name(), Type: m.Type, ProviderID: m.ID}
+			e.discard(ctx, lost, KindLost, fmt.Sprintf("%s (%s) carries this Trireme's labels but has no record", m.Name, m.ID))
 		}
-		for _, m := range byID {
-			if !onRecord[m.Name] {
-				lost := state.Machine{Name: m.Name, Provider: p.Name(), Type: m.Type, ProviderID: m.ID}
-				e.discard(ctx, lost, KindLost, fmt.Sprintf("%s (%s) carries this Trireme's labels but has no record", m.Name, m.ID))
-			}
-		}
-		listed[p.Name()] = byID
 	}
 
 	machines := e.lastGood.Machines
 	idle := []state.Machine{}
 	for _, r := range records {
-		byID, ok := listed[r.Provider]
-		if !ok {
-			continue
-		}
 		if r.State == state.MachineAbandoned && e.gone(ctx, r) {
 			e.retired(ctx, r, fmt.Sprintf("%s (%s), which Trireme gave up, is gone at %s", r.Name, r.ProviderID, r.Provider))
 		}
@@ -172,11 +164,15 @@ func (e *Engine) reconcile(ctx context.Context, now time.Time, records []state.M
 }
 
 func (e *Engine) offline(ctx context.Context, now time.Time, r state.Machine, w jobsystem.Worker) {
-	if now.Sub(w.OfflineSince) >= abandonAfter {
-		e.abandon(ctx, r, fmt.Sprintf("%s has been offline in the job system for %s", r.Name, now.Sub(w.OfflineSince).Round(time.Minute)))
+	restarted, ok := e.reconnected[r.Name]
+	lost := w.OfflineSince
+	if lost.IsZero() {
+		lost = cmp.Or(restarted, now)
+	}
+	if now.Sub(lost) >= abandonAfter {
+		e.abandon(ctx, r, fmt.Sprintf("%s has been offline in the job system for %s", r.Name, now.Sub(lost).Round(time.Minute)))
 		return
 	}
-	restarted, ok := e.reconnected[r.Name]
 	since := w.OfflineSince
 	if restarted.After(since) {
 		since = restarted
@@ -193,9 +189,8 @@ func (e *Engine) offline(ctx context.Context, now time.Time, r state.Machine, w 
 	}
 	e.report(ctx, r, KindReconnect, fmt.Sprintf("%s has been offline in the job system for %s; restarting its forward",
 		r.Name, now.Sub(since).Round(time.Second)))
-	p := e.providers[r.Provider]
-	p.Disconnect(machineOf(r))
-	err := e.connect(ctx, p, machineOf(r))
+	e.opts.Provider.Disconnect(machineOf(r))
+	err := e.connect(ctx, machineOf(r))
 	e.reconnected[r.Name] = e.opts.Now()
 	if err != nil {
 		e.discard(ctx, r, KindOffline, fmt.Sprintf("restarting the forward of %s failed: %v", r.Name, err))
@@ -207,25 +202,18 @@ func (e *Engine) abandon(ctx context.Context, r state.Machine, why string) {
 	if err := e.opts.Store.SetMachine(ctx, r.Name, state.MachineAbandoned, "", e.opts.Now()); err != nil {
 		detail += fmt.Sprintf("; but recording that failed: %v", err)
 	}
-	if p, ok := e.providers[r.Provider]; ok {
-		p.Disconnect(machineOf(r))
-	}
+	e.opts.Provider.Disconnect(machineOf(r))
 	e.report(ctx, r, KindAbandoned, detail)
 }
 
 func (e *Engine) gone(ctx context.Context, r state.Machine) bool {
-	alive, err := e.providers[r.Provider].Alive(ctx, machineOf(r))
+	alive, err := e.opts.Provider.Alive(ctx, machineOf(r))
 	return err == nil && !alive
 }
 
 func (e *Engine) discard(ctx context.Context, r state.Machine, kind, detail string) (kept bool) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
-	p, ok := e.providers[r.Provider]
-	if !ok {
-		e.deleteFailed(ctx, r, fmt.Errorf("no provider %s is configured", r.Provider))
-		return false
-	}
 	workers, err := e.opts.Jobs.Workers(ctx)
 	if err != nil {
 		e.deleteFailed(ctx, r, fmt.Errorf("reading workers: %w", err))
@@ -244,7 +232,7 @@ func (e *Engine) discard(ctx context.Context, r state.Machine, kind, detail stri
 		e.report(ctx, r, kind, detail)
 	}
 	if r.ProviderID == "" {
-		owned, err := e.owned(ctx, p)
+		owned, err := e.owned(ctx)
 		if err != nil {
 			e.deleteFailed(ctx, r, err)
 			return false
@@ -259,8 +247,8 @@ func (e *Engine) discard(ctx context.Context, r state.Machine, kind, detail stri
 			return false
 		}
 	}
-	p.Disconnect(machineOf(r))
-	if err := p.Delete(ctx, machineOf(r)); err != nil {
+	e.opts.Provider.Disconnect(machineOf(r))
+	if err := e.opts.Provider.Delete(ctx, machineOf(r)); err != nil {
 		e.deleteFailed(ctx, r, err)
 		return false
 	}
@@ -337,28 +325,23 @@ func (e *Engine) resume(ctx context.Context) error {
 }
 
 func (e *Engine) connectAgain(ctx context.Context, r state.Machine) {
-	p, ok := e.providers[r.Provider]
-	err := fmt.Errorf("no provider %s is configured", r.Provider)
-	if ok {
-		err = e.connect(ctx, p, machineOf(r))
-	}
-	if err != nil {
+	if err := e.connect(ctx, machineOf(r)); err != nil {
 		e.report(ctx, r, KindConnectFailed, fmt.Sprintf("connecting %s again failed: %v; it stays", r.Name, err))
 		return
 	}
 	e.reconnected[r.Name] = e.opts.Now()
 }
 
-func (e *Engine) connect(ctx context.Context, p provider.Provider, m provider.Machine) error {
+func (e *Engine) connect(ctx context.Context, m provider.Machine) error {
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	return p.Connect(ctx, m, e.opts.Jobs.CoordinatorPort())
+	return e.opts.Provider.Connect(ctx, m, e.opts.Jobs.CoordinatorPort())
 }
 
-func (e *Engine) owned(ctx context.Context, p provider.Provider) (map[string]provider.Machine, error) {
-	listed, err := p.List(ctx, e.opts.Owner.Labels())
+func (e *Engine) owned(ctx context.Context) (map[string]provider.Machine, error) {
+	listed, err := e.opts.Provider.List(ctx, e.opts.Owner.Labels())
 	if err != nil {
-		return nil, fmt.Errorf("listing machines at %s: %w", p.Name(), err)
+		return nil, fmt.Errorf("listing machines at %s: %w", e.opts.Provider.Name(), err)
 	}
 	byID := map[string]provider.Machine{}
 	for _, m := range listed {

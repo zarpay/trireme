@@ -18,7 +18,7 @@ func main() {
 	defer stop()
 
 	client := &http.Client{Timeout: 30 * time.Second}
-	if err := cli.New(client, time.Now, takt.Command("takt")).ExecuteContext(ctx); err != nil {
+	if err := cli.New(client, time.Now, takt.Command()).ExecuteContext(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		stop()
 		os.Exit(1)

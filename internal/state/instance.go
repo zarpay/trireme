@@ -2,7 +2,6 @@ package state
 
 import (
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -30,11 +29,7 @@ func InstanceID(path string) (string, error) {
 }
 
 func newInstanceID(path string) (string, error) {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	id := hex.EncodeToString(buf)
+	id := strings.ToLower(rand.Text())
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", fmt.Errorf("creating state folder: %w", err)
 	}

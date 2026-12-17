@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/zarpay/trireme/internal/jobsystem"
-	"github.com/zarpay/trireme/internal/provider"
 	"github.com/zarpay/trireme/internal/state"
 )
 
@@ -25,7 +24,7 @@ type nameRefusedError struct{ reason string }
 
 func (e *nameRefusedError) Error() string { return e.reason }
 
-func (e *Engine) name(ctx context.Context, p provider.Provider, template, typ string) (string, error) {
+func (e *Engine) name(ctx context.Context, template, typ string) (string, error) {
 	workers, err := e.opts.Jobs.Workers(ctx)
 	if err != nil {
 		return "", fmt.Errorf("reading workers: %w", err)
@@ -37,7 +36,7 @@ func (e *Engine) name(ctx context.Context, p provider.Provider, template, typ st
 	values := map[string]string{
 		"user":     nameSafe(e.opts.Owner.User),
 		"host":     nameSafe(e.opts.Owner.Host),
-		"provider": p.Name(),
+		"provider": e.opts.Provider.Name(),
 		"type":     typ,
 		"seq":      strconv.Itoa(launches + 1),
 	}
@@ -56,7 +55,7 @@ func (e *Engine) name(ctx context.Context, p provider.Provider, template, typ st
 		if err := e.opts.Jobs.CheckName(name); err != nil {
 			return "", &nameRefusedError{reason: fmt.Sprintf("machines.name %q gives %v", template, err)}
 		}
-		why, err := e.taken(ctx, p, workers, name)
+		why, err := e.taken(ctx, workers, name)
 		if err != nil {
 			return "", err
 		}
@@ -68,7 +67,7 @@ func (e *Engine) name(ctx context.Context, p provider.Provider, template, typ st
 	return "", &nameRefusedError{reason: "refused every name machines.name gave, so that no machine loses its own: " + strings.Join(reasons, "; ")}
 }
 
-func (e *Engine) taken(ctx context.Context, p provider.Provider, workers []jobsystem.Worker, name string) (string, error) {
+func (e *Engine) taken(ctx context.Context, workers []jobsystem.Worker, name string) (string, error) {
 	rec, ours, err := e.opts.Store.MachineNamed(ctx, name)
 	if err != nil {
 		return "", err
@@ -82,6 +81,7 @@ func (e *Engine) taken(ctx context.Context, p provider.Provider, workers []jobsy
 	if slices.ContainsFunc(workers, func(w jobsystem.Worker) bool { return w.Name == name }) {
 		return "is a worker in the job system already", nil
 	}
+	p := e.opts.Provider
 	exists, err := p.HasName(ctx, name)
 	if err != nil {
 		return "", fmt.Errorf("looking up %s at %s: %w", name, p.Name(), err)

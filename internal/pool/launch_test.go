@@ -78,7 +78,7 @@ func TestEngine_Launch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, "")
+			w := newWorld(t, "", false)
 			w.env = tt.env
 			for name, content := range tt.files {
 				w.write(name, content)
@@ -182,7 +182,7 @@ func TestEngine_BringUp(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, tt.config)
+			w := newWorld(t, tt.config, false)
 			tt.breakIt(w)
 			w.restart()
 			w.wait("job", 1, 2048)
@@ -209,7 +209,7 @@ func TestEngine_BringUp(t *testing.T) {
 
 func TestEngine_BackoffUntil(t *testing.T) {
 	t.Run("doubles with each failure", func(t *testing.T) {
-		w := newWorld(t, "")
+		w := newWorld(t, "", false)
 		w.provider.launchErr = errors.New("no capacity")
 		w.wait("job", 1, 2048)
 		w.settle()
@@ -235,7 +235,7 @@ func TestEngine_BackoffUntil(t *testing.T) {
 	})
 
 	t.Run("resets on success", func(t *testing.T) {
-		w := newWorld(t, "")
+		w := newWorld(t, "", false)
 		w.provider.launchErr = errors.New("no capacity")
 		w.wait("job", 1, 2048)
 		w.settle()
@@ -252,8 +252,30 @@ func TestEngine_BackoffUntil(t *testing.T) {
 		}
 	})
 
+	t.Run("ignores a launch cut short by a stop", func(t *testing.T) {
+		w := newWorld(t, "", false)
+		w.provider.hold = make(chan struct{})
+		w.wait("job", 1, 2048)
+		ctx, cancel := context.WithCancel(context.Background())
+		if _, err := w.engine.Pass(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		w.engine.Wait()
+		if len(w.machines()) != 0 || !slices.Contains(w.kinds(), pool.KindInterrupted) || slices.Contains(w.kinds(), pool.KindFailed) {
+			t.Fatalf("machines %+v, events %v; want it cleaned up as interrupted, not failed", w.machines(), w.kinds())
+		}
+
+		w.provider.hold = nil
+		w.advance(5 * time.Second)
+		w.settle()
+		if got := len(w.provider.launched()); got != 2 {
+			t.Errorf("launches = %d, want the next at once", got)
+		}
+	})
+
 	t.Run("holds only the failed config", func(t *testing.T) {
-		w := newWorld(t, "")
+		w := newWorld(t, "", false)
 		w.provider.failScript = "exit 1"
 		w.write("bad/trireme.toml", "[providers.boat]\nprovision = \"make setup || exit 1\"\n")
 		w.write("good/trireme.toml", "[providers.boat]\nprovision = \"make setup\"\n")
@@ -319,7 +341,7 @@ func TestEngine_Name(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, tt.config)
+			w := newWorld(t, tt.config, false)
 			if tt.setup != nil {
 				tt.setup(w)
 			}

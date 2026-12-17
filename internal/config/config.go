@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -20,8 +19,9 @@ import (
 )
 
 type Config struct {
-	Machines  Machines
-	providers map[string]map[string]any
+	Machines Machines
+	Boat     Boat
+	hasBoat  bool
 }
 
 type Machines struct {
@@ -32,19 +32,17 @@ type Machines struct {
 	ProvisionTimeout time.Duration
 }
 
+type Boat struct {
+	Org         string
+	Environment string
+	Image       string
+	Provision   string
+}
+
 type Machine struct {
 	Provider  string
 	Image     string
 	Provision string
-}
-
-type MachineValues struct {
-	Name, Provider, Type string
-}
-
-type Account struct {
-	provider string
-	values   map[string]any
 }
 
 type Layers struct {
@@ -54,8 +52,10 @@ type Layers struct {
 }
 
 type layer struct {
-	Machines  machinesLayer             `toml:"machines"`
-	Providers map[string]map[string]any `toml:"providers"`
+	Machines  machinesLayer `toml:"machines"`
+	Providers struct {
+		Boat *boatLayer `toml:"boat"`
+	} `toml:"providers"`
 }
 
 type machinesLayer struct {
@@ -66,18 +66,29 @@ type machinesLayer struct {
 	ProvisionTimeout *time.Duration `toml:"provision_timeout"`
 }
 
+type boatLayer struct {
+	Org         *string `toml:"org"`
+	Environment *string `toml:"environment"`
+	Image       *string `toml:"image"`
+	Provision   *string `toml:"provision"`
+}
+
 var (
 	placeholder      = regexp.MustCompile(`\{\{\s*([a-z_]+(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*\}\}`)
 	nameTemplates    = []string{"user", "host", "seq", "provider", "type", "rand"}
 	machineTemplates = []string{"machine.name", "machine.provider", "machine.type"}
 )
 
-func Default() Layers {
+func Default() (Layers, error) {
+	home, err := Home()
+	if err != nil {
+		return Layers{}, err
+	}
 	return Layers{
 		System: "/etc/trireme/config.toml",
-		User:   filepath.Join(Home(), "trireme", "config.toml"),
+		User:   filepath.Join(home, "trireme", "config.toml"),
 		Env:    os.Environ,
-	}
+	}, nil
 }
 
 func (l Layers) Resolve(workDir string) (Config, error) {
@@ -88,7 +99,6 @@ func (l Layers) Resolve(workDir string) (Config, error) {
 			RetireIdleAfter:  time.Hour,
 			ProvisionTimeout: 15 * time.Minute,
 		},
-		providers: map[string]map[string]any{},
 	}
 	env := map[string]string{}
 	for _, kv := range l.Env() {
@@ -113,8 +123,8 @@ func (l Layers) Resolve(workDir string) (Config, error) {
 
 	m := c.Machines
 	switch {
-	case len(c.providers) == 0:
-		return Config{}, fmt.Errorf("no providers: add a [providers.<name>] section to %s", l.User)
+	case !c.hasBoat:
+		return Config{}, fmt.Errorf("no providers: add a [providers.boat] section to %s", l.User)
 	case m.Max < 0:
 		return Config{}, fmt.Errorf("machines.max is %d, it must be 0 or more", m.Max)
 	case m.Min < 0:
@@ -129,37 +139,8 @@ func (l Layers) Resolve(workDir string) (Config, error) {
 	return c, nil
 }
 
-func (c Config) Machine(provider string) (Machine, bool) {
-	p, ok := c.providers[provider]
-	if !ok {
-		return Machine{}, false
-	}
-	image, _ := p["image"].(string)
-	provision, _ := p["provision"].(string)
-	return Machine{Provider: provider, Image: image, Provision: provision}, true
-}
-
-func (c Config) Accounts() map[string]Account {
-	accounts := make(map[string]Account, len(c.providers))
-	for name, p := range c.providers {
-		values := maps.Clone(p)
-		delete(values, "image")
-		delete(values, "provision")
-		accounts[name] = Account{provider: name, values: values}
-	}
-	return accounts
-}
-
-func (a Account) Decode(into any) error {
-	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(a.values); err != nil {
-		return fmt.Errorf("providers.%s: %w", a.provider, err)
-	}
-	meta, err := toml.Decode(buf.String(), into)
-	if err != nil {
-		return fmt.Errorf("providers.%s: %w", a.provider, err)
-	}
-	return unknown(meta, "providers."+a.provider+".")
+func (c Config) Machine() Machine {
+	return Machine{Provider: "boat", Image: c.Boat.Image, Provision: c.Boat.Provision}
 }
 
 func (m Machine) Key() string {
@@ -167,8 +148,8 @@ func (m Machine) Key() string {
 	return hex.EncodeToString(sum[:6])
 }
 
-func (m Machine) Render(v MachineValues) Machine {
-	values := map[string]string{"machine.name": v.Name, "machine.provider": v.Provider, "machine.type": v.Type}
+func (m Machine) Render(name, typ string) Machine {
+	values := map[string]string{"machine.name": name, "machine.provider": m.Provider, "machine.type": typ}
 	fill := func(s string) string {
 		return placeholder.ReplaceAllStringFunc(s, func(match string) string {
 			if value, ok := values[placeholder.FindStringSubmatch(match)[1]]; ok {
@@ -200,7 +181,7 @@ func readFile(path string, project bool, env map[string]string) (layer, error) {
 	if err != nil {
 		return layer{}, err
 	}
-	if err := unknown(meta, ""); err != nil {
+	if err := unknown(meta); err != nil {
 		return layer{}, err
 	}
 	if project {
@@ -215,7 +196,8 @@ func readFile(path string, project bool, env map[string]string) (layer, error) {
 }
 
 func fromEnv(env map[string]string) (layer, error) {
-	l := layer{Providers: map[string]map[string]any{}}
+	l := layer{}
+	boat := &boatLayer{}
 	for _, name := range slices.Sorted(maps.Keys(env)) {
 		v := env[name]
 		var err error
@@ -230,17 +212,14 @@ func fromEnv(env map[string]string) (layer, error) {
 			l.Machines.ProvisionTimeout, err = envDuration(name, v)
 		case "TRIREME_MACHINES_NAME":
 			l.Machines.Name = &v
-		default:
-			rest, isProvider := strings.CutPrefix(name, "TRIREME_PROVIDERS_")
-			provider, key, ok := strings.Cut(rest, "_")
-			if !isProvider || !ok {
-				continue
-			}
-			provider = strings.ToLower(provider)
-			if l.Providers[provider] == nil {
-				l.Providers[provider] = map[string]any{}
-			}
-			l.Providers[provider][strings.ToLower(key)] = v
+		case "TRIREME_PROVIDERS_BOAT_ORG":
+			boat.Org, l.Providers.Boat = &v, boat
+		case "TRIREME_PROVIDERS_BOAT_ENVIRONMENT":
+			boat.Environment, l.Providers.Boat = &v, boat
+		case "TRIREME_PROVIDERS_BOAT_IMAGE":
+			boat.Image, l.Providers.Boat = &v, boat
+		case "TRIREME_PROVIDERS_BOAT_PROVISION":
+			boat.Provision, l.Providers.Boat = &v, boat
 		}
 		if err != nil {
 			return layer{}, err
@@ -266,16 +245,8 @@ func envDuration(name, v string) (*time.Duration, error) {
 }
 
 func (l layer) projectOnly() error {
-	account := []string{}
-	for _, name := range slices.Sorted(maps.Keys(l.Providers)) {
-		for _, key := range slices.Sorted(maps.Keys(l.Providers[name])) {
-			if key != "image" && key != "provision" {
-				account = append(account, "providers."+name+"."+key)
-			}
-		}
-	}
-	if len(account) > 0 {
-		return fmt.Errorf("a project sets only image and provision of a provider: set %s in the user config or TRIREME_* variables", strings.Join(account, ", "))
+	if b := l.Providers.Boat; b != nil && (b.Org != nil || b.Environment != nil) {
+		return errors.New("a project sets only image and provision of a provider: set providers.boat.org and environment in the user config or TRIREME_* variables")
 	}
 	m := l.Machines
 	if m.Max != nil || m.Min != nil || m.RetireIdleAfter != nil || m.ProvisionTimeout != nil {
@@ -285,34 +256,29 @@ func (l layer) projectOnly() error {
 }
 
 func (l layer) expand(root string, env map[string]string) error {
-	if l.Machines.Name != nil {
-		name, err := expand("machines.name", *l.Machines.Name, root, env, nameTemplates)
+	type field struct {
+		key   string
+		value *string
+		keep  []string
+	}
+	fields := []field{{"machines.name", l.Machines.Name, nameTemplates}}
+	if b := l.Providers.Boat; b != nil {
+		fields = append(fields,
+			field{"providers.boat.org", b.Org, nil},
+			field{"providers.boat.environment", b.Environment, nil},
+			field{"providers.boat.image", b.Image, machineTemplates},
+			field{"providers.boat.provision", b.Provision, machineTemplates},
+		)
+	}
+	for _, f := range fields {
+		if f.value == nil {
+			continue
+		}
+		expanded, err := expand(f.key, *f.value, root, env, f.keep)
 		if err != nil {
 			return err
 		}
-		*l.Machines.Name = name
-	}
-	for _, name := range slices.Sorted(maps.Keys(l.Providers)) {
-		p := l.Providers[name]
-		for _, key := range slices.Sorted(maps.Keys(p)) {
-			isMachine := key == "image" || key == "provision"
-			s, ok := p[key].(string)
-			if !ok && isMachine {
-				return fmt.Errorf("providers.%s.%s is %v, it must be text", name, key, p[key])
-			}
-			if !ok {
-				continue
-			}
-			keep := []string{}
-			if isMachine {
-				keep = machineTemplates
-			}
-			expanded, err := expand("providers."+name+"."+key, s, root, env, keep)
-			if err != nil {
-				return err
-			}
-			p[key] = expanded
-		}
+		*f.value = expanded
 	}
 	return nil
 }
@@ -352,11 +318,12 @@ func (c *Config) merge(l layer) {
 	set(&c.Machines.Name, l.Machines.Name)
 	set(&c.Machines.RetireIdleAfter, l.Machines.RetireIdleAfter)
 	set(&c.Machines.ProvisionTimeout, l.Machines.ProvisionTimeout)
-	for name, values := range l.Providers {
-		if c.providers[name] == nil {
-			c.providers[name] = map[string]any{}
-		}
-		maps.Copy(c.providers[name], values)
+	if b := l.Providers.Boat; b != nil {
+		c.hasBoat = true
+		set(&c.Boat.Org, b.Org)
+		set(&c.Boat.Environment, b.Environment)
+		set(&c.Boat.Image, b.Image)
+		set(&c.Boat.Provision, b.Provision)
 	}
 }
 
@@ -366,14 +333,14 @@ func set[T any](dst, src *T) {
 	}
 }
 
-func unknown(meta toml.MetaData, prefix string) error {
+func unknown(meta toml.MetaData) error {
 	undecoded := meta.Undecoded()
 	if len(undecoded) == 0 {
 		return nil
 	}
 	keys := make([]string, 0, len(undecoded))
 	for _, k := range undecoded {
-		keys = append(keys, prefix+k.String())
+		keys = append(keys, k.String())
 	}
 	return fmt.Errorf("unknown settings %s", strings.Join(keys, ", "))
 }
@@ -398,25 +365,30 @@ func projectFiles(workDir string) []string {
 	return files
 }
 
-func Home() string {
-	return xdgDir("XDG_CONFIG_HOME", ".config")
-}
-
-func CachePath(name string) string {
-	return filepath.Join(xdgDir("XDG_CACHE_HOME", ".cache"), "trireme", name)
-}
-
-func StatePath(name string) string {
-	return filepath.Join(xdgDir("XDG_STATE_HOME", filepath.Join(".local", "state")), "trireme", name)
-}
-
-func xdgDir(env, fallback string) string {
-	if dir := os.Getenv(env); dir != "" {
-		return dir
-	}
-	home, err := os.UserHomeDir()
+func Home() (string, error) {
+	dir, err := os.UserConfigDir()
 	if err != nil {
-		return fallback
+		return "", fmt.Errorf("finding the config folder: %w", err)
 	}
-	return filepath.Join(home, fallback)
+	return dir, nil
+}
+
+func CachePath(name string) (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("finding the cache folder: %w", err)
+	}
+	return filepath.Join(dir, "trireme", name), nil
+}
+
+func StatePath(name string) (string, error) {
+	dir := os.Getenv("XDG_STATE_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("finding the state folder: %w", err)
+		}
+		dir = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(dir, "trireme", name), nil
 }

@@ -12,8 +12,8 @@ import (
 )
 
 type Catalog struct {
-	RefreshedAt time.Time                         `json:"refreshed_at"`
-	Providers   map[string][]provider.MachineType `json:"providers"`
+	RefreshedAt time.Time              `json:"refreshed_at"`
+	Types       []provider.MachineType `json:"types"`
 }
 
 func Load(path string) (Catalog, error) {
@@ -28,15 +28,12 @@ func Load(path string) (Catalog, error) {
 	return c, nil
 }
 
-func Refresh(ctx context.Context, path string, providers []provider.Provider, now time.Time) (Catalog, error) {
-	c := Catalog{RefreshedAt: now.UTC(), Providers: map[string][]provider.MachineType{}}
-	for _, p := range providers {
-		types, err := p.MachineTypes(ctx)
-		if err != nil {
-			return Catalog{}, fmt.Errorf("%s: %w", p.Name(), err)
-		}
-		c.Providers[p.Name()] = types
+func Refresh(ctx context.Context, path string, p provider.Provider, now time.Time) (Catalog, error) {
+	types, err := p.MachineTypes(ctx)
+	if err != nil {
+		return Catalog{}, fmt.Errorf("%s: %w", p.Name(), err)
 	}
+	c := Catalog{RefreshedAt: now.UTC(), Types: types}
 	if err := write(path, c); err != nil {
 		return Catalog{}, err
 	}

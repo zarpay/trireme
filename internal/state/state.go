@@ -90,19 +90,19 @@ type Event struct {
 }
 
 type Pass struct {
-	At      time.Time `json:"-"`
-	DryRun  bool      `json:"-"`
-	Waiting []Waiting `json:"waiting"`
+	At      time.Time
+	DryRun  bool
+	Waiting []Waiting
 }
 
 type Waiting struct {
-	Work         string    `json:"work"`
-	Source       string    `json:"source"`
-	Cores        int       `json:"cores"`
-	MemoryMB     int       `json:"memory_mb"`
-	Traits       []string  `json:"traits"`
-	WaitingSince time.Time `json:"waiting_since"`
-	Outcome      string    `json:"outcome"`
+	Work         string
+	Source       string
+	Cores        int
+	MemoryMB     int
+	Traits       []string
+	WaitingSince time.Time
+	Outcome      string
 }
 
 func Open(path string) (*Store, error) {
@@ -176,7 +176,7 @@ func (s *Store) query(ctx context.Context, where string, args ...any) ([]Event, 
 }
 
 func (s *Store) SavePass(ctx context.Context, p Pass) error {
-	waiting, err := json.Marshal(p)
+	waiting, err := json.Marshal(p.Waiting)
 	if err != nil {
 		return fmt.Errorf("encoding pass: %w", err)
 	}
@@ -200,7 +200,7 @@ func (s *Store) LastPass(ctx context.Context) (Pass, bool, error) {
 	if err != nil {
 		return Pass{}, false, fmt.Errorf("reading last pass: %w", err)
 	}
-	if err := json.Unmarshal([]byte(waiting), &p); err != nil {
+	if err := json.Unmarshal([]byte(waiting), &p.Waiting); err != nil {
 		return Pass{}, false, fmt.Errorf("reading last pass: %w", err)
 	}
 	if p.At, err = parseTime(at); err != nil {

@@ -18,6 +18,7 @@ import (
 
 const (
 	port          = 7743
+	runTimeout    = 30 * time.Second
 	enlistTimeout = 3 * time.Minute
 	enlistPoll    = 2 * time.Second
 	// Measured on Boat (2026-12-16): a fresh machine's system with a Takt worker holds up to 1.3 GB.
@@ -32,10 +33,12 @@ var (
 
 type Runner func(ctx context.Context, args ...string) ([]byte, error)
 
-func Command(bin string) Runner {
+func Command() Runner {
 	return func(ctx context.Context, args ...string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(ctx, runTimeout)
+		defer cancel()
 		var stderr bytes.Buffer
-		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd := exec.CommandContext(ctx, "takt", args...)
 		cmd.Stderr = &stderr
 		out, err := cmd.Output()
 		if err != nil {
@@ -165,9 +168,6 @@ func (a *Adapter) CoordinatorPort() int {
 
 // Enlist dials the coordinator at 127.0.0.1, which the provider's forward carries to this host.
 func (a *Adapter) Enlist(ctx context.Context, name string, on jobsystem.Shell) error {
-	if err := a.CheckName(name); err != nil {
-		return err
-	}
 	out, err := a.run(ctx, "join-command", "--host", "127.0.0.1")
 	if err != nil {
 		return err

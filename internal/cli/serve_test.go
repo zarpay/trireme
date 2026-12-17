@@ -24,19 +24,6 @@ func fakeTakt(_ context.Context, args ...string) ([]byte, error) {
 	return nil, errors.New("unexpected takt call")
 }
 
-type stopAtLaunch struct {
-	bytes.Buffer
-	cancel context.CancelFunc
-}
-
-func (s *stopAtLaunch) Write(p []byte) (int, error) {
-	n, err := s.Buffer.Write(p)
-	if strings.Contains(s.String(), "would launch") {
-		s.cancel()
-	}
-	return n, err
-}
-
 func setupServe(t *testing.T) *env {
 	t.Helper()
 	e := setup(t, "[providers.boat]\n")
@@ -48,15 +35,31 @@ func dryRun(t *testing.T, e *env) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out := &stopAtLaunch{cancel: cancel}
-	if err := e.exec(ctx, out, fakeTakt, "serve", "--dry-run", "--every", "1h"); err != nil {
-		t.Fatalf("serve: %v\n%s", err, out)
+	calls := 0
+	stopAtSecondPass := func(ctx context.Context, args ...string) ([]byte, error) {
+		if calls++; calls == 2 {
+			cancel()
+		}
+		return fakeTakt(ctx, args...)
 	}
+	var out bytes.Buffer
+	if err := e.exec(ctx, &out, stopAtSecondPass, "serve", "--dry-run", "--every", "10ms"); err != nil {
+		t.Fatalf("serve: %v\n%s", err, &out)
+	}
+}
+
+func statePath(t *testing.T, name string) string {
+	t.Helper()
+	path, err := config.StatePath(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func openStore(t *testing.T) *state.Store {
 	t.Helper()
-	store, err := state.Open(config.StatePath("trireme.db"))
+	store, err := state.Open(statePath(t, "trireme.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +71,7 @@ func TestServe(t *testing.T) {
 	for _, args := range [][]string{{"serve", "--dry-run"}, {"serve"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			e := setupServe(t)
-			unlock, err := state.Lock(config.StatePath("trireme.lock"))
+			unlock, err := state.Lock(statePath(t, "trireme.lock"))
 			if err != nil {
 				t.Fatal(err)
 			}

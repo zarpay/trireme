@@ -14,7 +14,7 @@ When jobs wait in [Takt](https://github.com/crmne/takt) and none of your machine
 
 [Boat](https://boat.dev) is the first cloud provider.
 
-Trireme is at an early stage. It builds the catalogue: the machine types each provider offers, with their size, price and whether your plan allows them. It watches Takt, and when work waits that none of your machines can take, it launches a Boat machine and adds it to Takt. When the machine has been idle for an hour, it takes it out of Takt and deletes it.
+Trireme is at an early stage. It builds the catalogue: the machine types Boat offers, with their size, price and whether your plan allows them. It watches Takt, and when work waits that none of your machines can take, it launches a Boat machine and adds it to Takt. When the machine has been idle for an hour, it takes it out of Takt and deletes it.
 
 ## Install
 
@@ -87,7 +87,7 @@ environment = "takt"
 Like [mise](https://mise.jdx.dev/configuration.html), Trireme reads config in layers, and a deeper layer wins:
 
 1. `/etc/trireme/config.toml`
-2. `~/.config/trireme/config.toml` (or `$XDG_CONFIG_HOME/trireme/config.toml`)
+2. `~/.config/trireme/config.toml` (or `$XDG_CONFIG_HOME/trireme/config.toml`; on macOS, `~/Library/Application Support/trireme/config.toml`)
 3. `trireme.toml` and `trireme.local.toml` in the folder a job was submitted from and every folder above it. An inner folder wins over an outer one, and `trireme.local.toml` wins over the `trireme.toml` beside it. Commit `trireme.toml` with the project; keep `trireme.local.toml` out of git for your own changes.
 4. `TRIREME_*` variables in Trireme's environment
 
@@ -106,8 +106,6 @@ A project sets only `image` and `provision` of a provider. The rest of a provide
 | `TRIREME_PROVIDERS_BOAT_ENVIRONMENT` | `providers.boat.environment` |
 | `TRIREME_PROVIDERS_BOAT_IMAGE` | `providers.boat.image` |
 | `TRIREME_PROVIDERS_BOAT_PROVISION` | `providers.boat.provision` |
-
-Any `TRIREME_PROVIDERS_<NAME>_<KEY>` sets `providers.<name>.<key>`, in lowercase.
 
 ### Image and provisioning
 
@@ -159,7 +157,7 @@ Every 5 seconds, Trireme reads Takt's waiting work. Work that Takt says waits fo
 trireme serve
 ```
 
-Without `--dry-run`, Trireme launches that machine, forwards Takt's coordinator port to it with `boat forward --reverse`, runs the provisioning script and joins it to Takt. The waiting work then runs there. A launch that fails is deleted, and Trireme waits longer before each new try of that type: 1 minute, then 2, 4, up to 30.
+Without `--dry-run`, Trireme launches that machine, forwards Takt's coordinator port to it with `boat forward --reverse`, runs the provisioning script and joins it to Takt. The waiting work then runs there. A launch that fails is deleted, and Trireme waits longer before each new try of that type: 1 minute, then 2, 4, up to 30. A launch cut short because Trireme stops is deleted too, but does not count as a failure.
 
 A machine that has run no job for `machines.retire_idle_after` is drained, removed from Takt and deleted. Trireme never removes a machine that runs a job.
 
@@ -191,7 +189,7 @@ systemd stops user services when you log out. To keep Trireme running, run `logi
 trireme catalog refresh
 ```
 
-This writes the catalogue to `~/.cache/trireme/catalog.json` and prints it:
+This writes the catalogue to `~/.cache/trireme/catalog.json` (on macOS, `~/Library/Caches/trireme/catalog.json`) and prints it:
 
 ```
 boat  small    2 vCPU   4 GB   $0.018/h  available

@@ -30,9 +30,6 @@ type sandbox struct {
 }
 
 func (s sandbox) machine() provider.Machine {
-	if s.Labels == nil {
-		s.Labels = map[string]string{}
-	}
 	return provider.Machine{ID: s.ID, Name: s.Name, Type: s.Type, Labels: s.Labels}
 }
 

@@ -21,13 +21,17 @@ func TestLive(t *testing.T) {
 	if os.Getenv("TRIREME_LIVE") != "1" {
 		t.Skip("set TRIREME_LIVE=1 to launch a real Boat machine")
 	}
-	token, err := boat.Token(config.Home())
+	home, err := config.Home()
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := boat.Token(home)
 	if err != nil {
 		t.Skipf("no Boat credentials: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
-	jobs := takt.New(takt.Command("takt"))
+	jobs := takt.New(takt.Command())
 	host, err := os.Hostname()
 	if err != nil {
 		t.Fatal(err)

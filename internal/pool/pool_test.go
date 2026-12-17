@@ -50,24 +50,17 @@ type world struct {
 	now   time.Time
 }
 
-func newWorld(t *testing.T, cfg string) *world {
+func newWorld(t *testing.T, cfg string, dryRun bool) *world {
 	t.Helper()
 	w := &world{
 		t:        t,
 		dir:      t.TempDir(),
+		dryRun:   dryRun,
 		now:      time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC),
 		jobs:     &fakeJobs{},
 		provider: newFakeProvider(),
 	}
 	w.write("config.toml", "[providers.boat]\n"+cfg)
-	w.restart()
-	return w
-}
-
-func newDryRun(t *testing.T, cfg string) *world {
-	t.Helper()
-	w := newWorld(t, cfg)
-	w.dryRun = true
 	w.restart()
 	return w
 }
@@ -98,10 +91,10 @@ func (w *world) restart() {
 	w.t.Cleanup(func() { store.Close() })
 	w.store = store
 	w.engine = pool.New(pool.Options{
-		Jobs:      w.jobs,
-		Providers: []provider.Provider{w.provider},
-		Store:     store,
-		Now:       w.time,
+		Jobs:     w.jobs,
+		Provider: w.provider,
+		Store:    store,
+		Now:      w.time,
 		Config: config.Layers{
 			System: w.path("system.toml"),
 			User:   w.path("config.toml"),
@@ -131,7 +124,7 @@ func (w *world) advance(d time.Duration) {
 	w.now = w.now.Add(d)
 }
 
-func (w *world) pass() pool.Result {
+func (w *world) pass() state.Pass {
 	w.t.Helper()
 	res, err := w.engine.Pass(context.Background())
 	if err != nil {
@@ -140,7 +133,7 @@ func (w *world) pass() pool.Result {
 	return res
 }
 
-func (w *world) settle() pool.Result {
+func (w *world) settle() state.Pass {
 	w.t.Helper()
 	res := w.pass()
 	w.engine.Wait()
@@ -162,9 +155,9 @@ func (w *world) waitFrom(id, source string, cores, memoryMB int, traits ...strin
 	})
 }
 
-func outcomes(res pool.Result) []string {
+func outcomes(pass state.Pass) []string {
 	out := []string{}
-	for _, item := range res.Pass.Waiting {
+	for _, item := range pass.Waiting {
 		out = append(out, item.Outcome)
 	}
 	return out
@@ -227,7 +220,7 @@ func TestPlanner_Cheapest(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newDryRun(t, "")
+			w := newWorld(t, "", true)
 			w.wait("job", tt.cores, tt.memoryMB, tt.traits...)
 
 			want := "fits no machine type"
@@ -360,7 +353,7 @@ func TestPlanner_Place(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newDryRun(t, tt.config)
+			w := newWorld(t, tt.config, true)
 			w.env = tt.env
 			tt.setup(w)
 
@@ -397,7 +390,7 @@ func TestPlanner_Record(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newDryRun(t, tt.config)
+			w := newWorld(t, tt.config, true)
 			w.wait("job", 1, 5120)
 			w.pass()
 			w.advance(5 * time.Second)
@@ -417,7 +410,7 @@ func TestPlanner_Record(t *testing.T) {
 
 func TestPlanner_Catalog(t *testing.T) {
 	t.Run("refreshes once a day and keeps the old one on failure", func(t *testing.T) {
-		w := newDryRun(t, "")
+		w := newWorld(t, "", true)
 		w.pass()
 		w.advance(23 * time.Hour)
 		w.pass()
@@ -442,7 +435,7 @@ func TestPlanner_Catalog(t *testing.T) {
 	})
 
 	t.Run("fails without one", func(t *testing.T) {
-		w := newDryRun(t, "")
+		w := newWorld(t, "", true)
 		w.provider.typesErr = errors.New("boat is down")
 		if _, err := w.engine.Pass(context.Background()); err == nil || !strings.Contains(err.Error(), "boat is down") {
 			t.Errorf("pass error = %v, want the refresh error", err)
@@ -451,7 +444,7 @@ func TestPlanner_Catalog(t *testing.T) {
 }
 
 func TestPlanner_KeepMin(t *testing.T) {
-	w := newWorld(t, "[machines]\nmin = 1\n")
+	w := newWorld(t, "[machines]\nmin = 1\n", false)
 	w.settle()
 	w.advance(time.Minute)
 	w.settle()
@@ -463,7 +456,7 @@ func TestPlanner_KeepMin(t *testing.T) {
 
 func TestPlanner_Claim(t *testing.T) {
 	t.Run("machines on their way take waiting work", func(t *testing.T) {
-		w := newWorld(t, "")
+		w := newWorld(t, "", false)
 		w.provider.hold = make(chan struct{})
 		w.wait("a", 1, 2048)
 		w.wait("b", 1, 6144)
@@ -491,7 +484,7 @@ func TestPlanner_Claim(t *testing.T) {
 	})
 
 	t.Run("machines take only work of their config", func(t *testing.T) {
-		w := newWorld(t, "")
+		w := newWorld(t, "", false)
 		w.provider.hold = make(chan struct{})
 		t.Cleanup(func() { close(w.provider.hold); w.engine.Wait() })
 		w.write("a/trireme.toml", "[providers.boat]\nimage = \"image-a\"\n")

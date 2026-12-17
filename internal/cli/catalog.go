@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
-	"slices"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -21,11 +19,11 @@ import (
 func catalogCmd(d deps) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "catalog",
-		Short: "Machine types, sizes and prices of each provider",
+		Short: "Machine types, sizes and prices of Boat",
 	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "refresh",
-		Short: "Fetch the catalogue from each provider",
+		Short: "Fetch the catalogue from Boat",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return refreshCatalog(cmd.Context(), d, cmd.OutOrStdout())
@@ -35,45 +33,44 @@ func catalogCmd(d deps) *cobra.Command {
 }
 
 func refreshCatalog(ctx context.Context, d deps, out io.Writer) error {
-	path := config.CachePath("catalog.json")
+	path, err := config.CachePath("catalog.json")
+	if err != nil {
+		return err
+	}
 	failed := func(err error) error {
 		return fmt.Errorf("catalog refresh failed: %w (%s)", err, lastGood(path))
 	}
-	providers, err := openProviders(d, provider.Owner{}, io.Discard)
+	layers, err := config.Default()
 	if err != nil {
 		return failed(err)
 	}
-	c, err := catalog.Refresh(ctx, path, providers, d.now())
+	p, err := openBoat(d, layers, provider.Owner{}, io.Discard)
+	if err != nil {
+		return failed(err)
+	}
+	defer p.Close()
+	c, err := catalog.Refresh(ctx, path, p, d.now())
 	if err != nil {
 		return failed(err)
 	}
 	fmt.Fprintf(out, "Wrote %s\n\n", path)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	for _, name := range slices.Sorted(maps.Keys(c.Providers)) {
-		for _, t := range c.Providers[name] {
-			fmt.Fprintf(w, "%s\t%s\t%d vCPU\t%.1f GB\t$%.3f/h\t%s\n", name, t.Name, t.VCPU, float64(t.MemoryMB)/1024, t.HourlyUSD, availability(t))
-		}
+	for _, t := range c.Types {
+		fmt.Fprintf(w, "%s\t%s\t%d vCPU\t%.1f GB\t$%.3f/h\t%s\n", p.Name(), t.Name, t.VCPU, float64(t.MemoryMB)/1024, t.HourlyUSD, availability(t))
 	}
 	return w.Flush()
 }
 
-func openProviders(d deps, owner provider.Owner, log io.Writer) ([]provider.Provider, error) {
-	cfg, err := config.Default().Resolve("")
+func openBoat(d deps, layers config.Layers, owner provider.Owner, log io.Writer) (*boat.Provider, error) {
+	cfg, err := layers.Resolve("")
 	if err != nil {
 		return nil, err
 	}
-	providers := []provider.Provider{}
-	for _, name := range slices.Sorted(maps.Keys(cfg.Accounts())) {
-		if name != "boat" {
-			return nil, fmt.Errorf("providers.%s: Trireme knows only boat", name)
-		}
-		p, err := boat.Open(cfg.Accounts()[name], d.client, owner, log)
-		if err != nil {
-			return nil, fmt.Errorf("boat: %w", err)
-		}
-		providers = append(providers, p)
+	p, err := boat.Open(cfg.Boat, d.client, owner, log)
+	if err != nil {
+		return nil, fmt.Errorf("boat: %w", err)
 	}
-	return providers, nil
+	return p, nil
 }
 
 func lastGood(path string) string {

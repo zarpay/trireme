@@ -36,7 +36,7 @@ const (
   ]
 }`
 	boatSignIn   = `{"api_url":"https://ascii.dev","token":"boat_user","org":null}`
-	staleCatalog = `{"refreshed_at": "2026-12-15T12:00:00Z", "providers": {}}`
+	staleCatalog = `{"refreshed_at": "2026-12-15T12:00:00Z", "types": []}`
 )
 
 var (
@@ -184,8 +184,8 @@ func TestCatalogRefresh(t *testing.T) {
 			wantErr: "no size for xlarge",
 		},
 		{name: "signed out", config: "[providers.boat]\n", signedOut: true, cached: true, wantErr: "boat login"},
-		{name: "no config", wantErr: "add a [providers.<name>] section"},
-		{name: "unknown provider", config: "[providers.boot]\n", wantErr: "providers.boot: Trireme knows only boat"},
+		{name: "no config", wantErr: "add a [providers.boat] section"},
+		{name: "unknown provider", config: "[providers.boot]\n", wantErr: "unknown settings providers.boot"},
 		{name: "no providers", config: "# empty\n", wantErr: "no providers"},
 		{name: "unknown setting", config: "[providers.boat]\norganisation = \"ZAR\"\n", wantErr: "unknown settings providers.boat.organisation"},
 	}
@@ -231,7 +231,7 @@ func TestCatalogRefresh(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !c.RefreshedAt.Equal(noon) || !reflect.DeepEqual(c.Providers["boat"], boatTypes) {
+			if !c.RefreshedAt.Equal(noon) || !reflect.DeepEqual(c.Types, boatTypes) {
 				t.Errorf("catalogue = %+v, want boat types %+v at %v", c, boatTypes, noon)
 			}
 			if !strings.Contains(out, "not available: needs the $100/month plan") {

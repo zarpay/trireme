@@ -20,7 +20,13 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 		Short: "Run trireme serve as a systemd user service",
 	}
 	cmd.PersistentFlags().StringVar(&name, "name", "trireme", "Name of the systemd unit")
-	dir := filepath.Join(config.Home(), "systemd", "user")
+	unitDir := func() (string, error) {
+		home, err := config.Home()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(home, "systemd", "user"), nil
+	}
 
 	install := &cobra.Command{
 		Use:   "install [-- serve flags]",
@@ -51,6 +57,10 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 				}
 			}
 			u := service.Unit{Name: name, Exec: service.Exec(exe, home), Args: args, Env: env}
+			dir, err := unitDir()
+			if err != nil {
+				return err
+			}
 			unitPath, err := service.Install(cmd.Context(), run, dir, u)
 			if err != nil {
 				return err
@@ -68,6 +78,10 @@ func serviceCmd(run service.Systemctl) *cobra.Command {
 		Short: "Stop the service, disable it and remove it",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			dir, err := unitDir()
+			if err != nil {
+				return err
+			}
 			if err := service.Uninstall(cmd.Context(), run, dir, name); err != nil {
 				return err
 			}

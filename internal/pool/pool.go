@@ -31,6 +31,7 @@ const (
 	KindProvisioned     = "provisioned"
 	KindEnlisted        = "enlisted"
 	KindFailed          = "failed"
+	KindInterrupted     = "interrupted"
 	KindDeleted         = "deleted"
 	KindDeleteFailed    = "delete-failed"
 	KindConnectFailed   = "connect-failed"
@@ -55,7 +56,7 @@ const (
 
 type Options struct {
 	Jobs          jobsystem.Adapter
-	Providers     []provider.Provider
+	Provider      provider.Provider
 	Store         *state.Store
 	Now           func() time.Time
 	Config        config.Layers
@@ -69,20 +70,14 @@ type Options struct {
 }
 
 type Engine struct {
-	opts      Options
-	providers map[string]provider.Provider
-	inFlight  sync.WaitGroup
+	opts     Options
+	inFlight sync.WaitGroup
 
 	lastGood         config.Config
 	hasGood          bool
 	lastRefreshTried time.Time
 	reconnected      map[string]time.Time
 	keptAlive        map[string]time.Time
-}
-
-type Result struct {
-	Pass     state.Pass
-	Recorded []state.Event
 }
 
 func New(opts Options) *Engine {
@@ -95,16 +90,14 @@ func New(opts Options) *Engine {
 	if opts.LaunchTimeout == 0 {
 		opts.LaunchTimeout = 15 * time.Minute
 	}
-	e := &Engine{
+	if opts.Notify == nil {
+		opts.Notify = func(state.Event) {}
+	}
+	return &Engine{
 		opts:        opts,
-		providers:   map[string]provider.Provider{},
 		reconnected: map[string]time.Time{},
 		keptAlive:   map[string]time.Time{},
 	}
-	for _, p := range opts.Providers {
-		e.providers[p.Name()] = p
-	}
-	return e
 }
 
 func (e *Engine) Start(ctx context.Context, detail string) error {
@@ -121,12 +114,12 @@ func (e *Engine) Wait() {
 	e.inFlight.Wait()
 }
 
-func (e *Engine) Pass(ctx context.Context) (Result, error) {
+func (e *Engine) Pass(ctx context.Context) (state.Pass, error) {
 	now := e.opts.Now()
 	p := &planner{Engine: e, now: now}
-	p.res.Pass = state.Pass{At: now, DryRun: e.opts.DryRun, Waiting: []state.Waiting{}}
+	p.pass = state.Pass{At: now, DryRun: e.opts.DryRun, Waiting: []state.Waiting{}}
 	err := p.run(ctx)
-	return p.res, err
+	return p.pass, err
 }
 
 type planner struct {
@@ -135,7 +128,7 @@ type planner struct {
 	cat    catalog.Catalog
 	coming []state.Machine
 	up     int
-	res    Result
+	pass   state.Pass
 }
 
 func (p *planner) run(ctx context.Context) error {
@@ -174,7 +167,7 @@ func (p *planner) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		p.res.Pass.Waiting = append(p.res.Pass.Waiting, state.Waiting{
+		p.pass.Waiting = append(p.pass.Waiting, state.Waiting{
 			Work:         w.ID,
 			Source:       w.Source,
 			Cores:        w.Requirements.Cores,
@@ -187,7 +180,7 @@ func (p *planner) run(ctx context.Context) error {
 	if err := p.keepMin(ctx, base); err != nil {
 		return err
 	}
-	return p.opts.Store.SavePass(ctx, p.res.Pass)
+	return p.opts.Store.SavePass(ctx, p.pass)
 }
 
 func (p *planner) place(ctx context.Context, w jobsystem.Work, maxUp int) (string, error) {
@@ -206,10 +199,9 @@ func (p *planner) place(ctx context.Context, w jobsystem.Work, maxUp int) (strin
 		ev.Kind, ev.Detail = KindConfigError, fmt.Sprintf("%s; its config is broken: %v", why, err)
 		return fmt.Sprintf("waits: config: %v", err), p.record(ctx, ev)
 	}
-	t, prov, fits := p.cheapest(cfg, w.Requirements)
+	t, fits := p.cheapest(w.Requirements)
 	if fits {
-		machine, _ := cfg.Machine(prov)
-		ev.Config = machine.Key()
+		ev.Config = cfg.Machine().Key()
 	}
 	if m, ok := p.claim(w.Requirements, ev.Config); ok {
 		ev.Kind, ev.Provider, ev.Type, ev.Machine = KindCovered, m.Provider, m.Type, m.Name
@@ -221,6 +213,7 @@ func (p *planner) place(ctx context.Context, w jobsystem.Work, maxUp int) (strin
 		return "fits no machine type", p.record(ctx, ev)
 	}
 
+	prov := p.opts.Provider.Name()
 	ev.Provider, ev.Type = prov, t.Name
 	until, err := p.backoffUntil(ctx, ev)
 	if err != nil {
@@ -244,32 +237,30 @@ func (p *planner) place(ctx context.Context, w jobsystem.Work, maxUp int) (strin
 		p.up++
 		return fmt.Sprintf("would launch %s %s", prov, t.Name), p.record(ctx, ev)
 	}
-	name, err := p.launch(ctx, ev, cfg)
-	var refused *nameRefusedError
-	if errors.As(err, &refused) {
-		ev.Kind, ev.Detail = KindNameRefused, fmt.Sprintf("%s; %v", why, err)
-		return "waits: no free machine name", p.record(ctx, ev)
-	}
+	name, err := p.launch(ctx, ev, cfg, why)
 	if err != nil {
 		return "", err
+	}
+	if name == "" {
+		return "waits: no free machine name", nil
 	}
 	return fmt.Sprintf("launching %s %s as %s", prov, t.Name, name), nil
 }
 
 func (p *planner) keepMin(ctx context.Context, cfg config.Config) error {
 	for p.up < cfg.Machines.Min {
-		t, prov, ok := p.cheapest(cfg, jobsystem.Requirements{})
+		t, ok := p.cheapest(jobsystem.Requirements{})
 		if !ok {
 			return nil
 		}
-		machine, _ := cfg.Machine(prov)
-		ev := state.Event{At: p.now, Kind: KindPlanLaunch, Provider: prov, Type: t.Name, Config: machine.Key()}
+		prov := p.opts.Provider.Name()
+		ev := state.Event{At: p.now, Kind: KindPlanLaunch, Provider: prov, Type: t.Name, Config: cfg.Machine().Key()}
 		until, err := p.backoffUntil(ctx, ev)
 		if err != nil || p.now.Before(until) {
 			return err
 		}
-		ev.Detail = fmt.Sprintf("machines.min = %d, and %d are up; %s %s is the cheapest type, at $%.3f/h",
-			cfg.Machines.Min, p.up, prov, t.Name, t.HourlyUSD)
+		why := fmt.Sprintf("machines.min = %d", cfg.Machines.Min)
+		ev.Detail = fmt.Sprintf("%s, and %d are up; %s %s is the cheapest type, at $%.3f/h", why, p.up, prov, t.Name, t.HourlyUSD)
 		if p.opts.DryRun {
 			p.up++
 			if err := p.record(ctx, ev); err != nil {
@@ -277,31 +268,47 @@ func (p *planner) keepMin(ctx context.Context, cfg config.Config) error {
 			}
 			continue
 		}
-		_, err = p.launch(ctx, ev, cfg)
-		var refused *nameRefusedError
-		if errors.As(err, &refused) {
-			ev.Kind, ev.Detail = KindNameRefused, fmt.Sprintf("machines.min = %d; %v", cfg.Machines.Min, err)
-			return p.record(ctx, ev)
-		}
-		if err != nil {
+		if name, err := p.launch(ctx, ev, cfg, why); err != nil || name == "" {
 			return err
 		}
 	}
 	return nil
 }
 
-func (p *planner) launch(ctx context.Context, ev state.Event, cfg config.Config) (string, error) {
-	prov := p.providers[ev.Provider]
-	name, err := p.name(ctx, prov, cfg.Machines.Name, ev.Type)
+func (p *planner) launch(ctx context.Context, ev state.Event, cfg config.Config, why string) (string, error) {
+	name, err := p.name(ctx, cfg.Machines.Name, ev.Type)
+	var refused *nameRefusedError
+	if errors.As(err, &refused) {
+		ev.Kind, ev.Detail = KindNameRefused, fmt.Sprintf("%s; %v", why, err)
+		return "", p.record(ctx, ev)
+	}
 	if err != nil {
 		return "", err
 	}
 	ev.Kind, ev.Machine = KindLaunch, name
-	if err := p.start(ctx, prov, ev, cfg); err != nil {
+	rec := state.Machine{
+		Name:      name,
+		Provider:  ev.Provider,
+		Type:      ev.Type,
+		Config:    ev.Config,
+		State:     state.MachineLaunching,
+		CreatedAt: ev.At,
+		UpdatedAt: ev.At,
+	}
+	if err := p.opts.Store.AddMachine(ctx, rec); err != nil {
 		return "", err
 	}
+	if err := p.opts.Store.Record(ctx, ev); err != nil {
+		return "", err
+	}
+	p.opts.Notify(ev)
+	machine := cfg.Machine().Render(name, ev.Type)
+	p.inFlight.Add(1)
+	go func() {
+		defer p.inFlight.Done()
+		p.Engine.launch(ctx, rec, machine, cfg.Machines.ProvisionTimeout)
+	}()
 	p.up++
-	p.res.Recorded = append(p.res.Recorded, ev)
 	return name, nil
 }
 
@@ -320,7 +327,7 @@ func (p *planner) record(ctx context.Context, ev state.Event) error {
 	if err := p.opts.Store.Record(ctx, ev); err != nil {
 		return err
 	}
-	p.res.Recorded = append(p.res.Recorded, ev)
+	p.opts.Notify(ev)
 	return nil
 }
 
@@ -334,7 +341,7 @@ func (p *planner) catalog(ctx context.Context) (catalog.Catalog, error) {
 		return cat, nil
 	}
 	p.lastRefreshTried = p.now
-	fresh, err := catalog.Refresh(ctx, p.opts.CatalogPath, p.opts.Providers, p.now)
+	fresh, err := catalog.Refresh(ctx, p.opts.CatalogPath, p.opts.Provider, p.now)
 	if err == nil {
 		return fresh, nil
 	}
@@ -346,30 +353,24 @@ func (p *planner) catalog(ctx context.Context) (catalog.Catalog, error) {
 	if err := p.opts.Store.Record(ctx, ev); err != nil {
 		return catalog.Catalog{}, err
 	}
-	p.res.Recorded = append(p.res.Recorded, ev)
+	p.opts.Notify(ev)
 	return cat, nil
 }
 
-func (p *planner) cheapest(cfg config.Config, r jobsystem.Requirements) (provider.MachineType, string, bool) {
+func (p *planner) cheapest(r jobsystem.Requirements) (provider.MachineType, bool) {
 	var best provider.MachineType
-	bestProvider := ""
-	for name, types := range p.cat.Providers {
-		_, configured := cfg.Machine(name)
-		if _, open := p.providers[name]; !configured || !open {
+	found := false
+	for _, t := range p.cat.Types {
+		if !t.Available || !p.fits(t, r) {
 			continue
 		}
-		for _, t := range types {
-			if !t.Available || !p.fits(t, r) {
-				continue
-			}
-			cheaper := t.HourlyUSD < best.HourlyUSD
-			tie := t.HourlyUSD == best.HourlyUSD && name+t.Name < bestProvider+best.Name
-			if bestProvider == "" || cheaper || tie {
-				best, bestProvider = t, name
-			}
+		cheaper := t.HourlyUSD < best.HourlyUSD
+		tie := t.HourlyUSD == best.HourlyUSD && t.Name < best.Name
+		if !found || cheaper || tie {
+			best, found = t, true
 		}
 	}
-	return best, bestProvider, bestProvider != ""
+	return best, found
 }
 
 func (e *Engine) fits(t provider.MachineType, r jobsystem.Requirements) bool {
@@ -406,7 +407,5 @@ func (e *Engine) report(ctx context.Context, r state.Machine, kind, detail strin
 	if err := e.opts.Store.Record(ctx, ev); err != nil {
 		ev.Detail += fmt.Sprintf(" (not recorded: %v)", err)
 	}
-	if e.opts.Notify != nil {
-		e.opts.Notify(ev)
-	}
+	e.opts.Notify(ev)
 }

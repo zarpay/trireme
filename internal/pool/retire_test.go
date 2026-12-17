@@ -72,7 +72,7 @@ func TestEngine_Start(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, "")
+			w := newWorld(t, "", false)
 			ctx := context.Background()
 			if err := w.store.AddMachine(ctx, state.Machine{Name: name, Provider: "boat", Type: "small", ProviderID: tt.id, State: tt.state}); err != nil {
 				t.Fatal(err)
@@ -140,7 +140,7 @@ func TestEngine_Pass(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, "[machines]\nretire_idle_after = \"30m\"\n")
+			w := newWorld(t, "[machines]\nretire_idle_after = \"30m\"\n", false)
 			w.ready()
 			tt.breaks(w)
 			w.advance(time.Hour)
@@ -219,7 +219,7 @@ func TestEngine_Reconcile(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, tt.config)
+			w := newWorld(t, tt.config, false)
 			w.ready()
 			tt.change(w)
 			w.pass()
@@ -238,7 +238,7 @@ func TestEngine_Reconcile(t *testing.T) {
 	}
 
 	t.Run("machines without a record", func(t *testing.T) {
-		w := newWorld(t, "")
+		w := newWorld(t, "", false)
 		w.provider.add(provider.Machine{ID: "bx_lost", Name: "trireme-hans-lost", Labels: owned})
 		w.provider.add(provider.Machine{ID: "bx_busy", Name: "trireme-hans-busy", Labels: owned})
 		w.provider.add(provider.Machine{ID: "bx_other_host", Name: "trireme-hans-x", Labels: map[string]string{"trireme.user": "Hans", "trireme.host": "laptop"}})
@@ -351,7 +351,7 @@ func TestEngine_Discard(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, "")
+			w := newWorld(t, "", false)
 			tt.run(w)
 
 			if len(w.jobs.retired) != 0 || len(w.provider.deleted) != 0 || !w.jobs.worker(first) {
@@ -372,18 +372,28 @@ func TestEngine_Discard(t *testing.T) {
 
 func TestEngine_Offline(t *testing.T) {
 	tests := []struct {
-		name       string
-		comesBack  bool
-		connectErr error
+		name         string
+		unknownSince bool
+		comesBack    bool
+		connectErr   error
 	}{
 		{name: "comes back", comesBack: true},
 		{name: "stays offline"},
 		{name: "forward fails", connectErr: errors.New("does not reach port 7743")},
+		{name: "offline since unknown", unknownSince: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, "")
+			w := newWorld(t, "", false)
 			w.ready()
+			if tt.unknownSince {
+				w.jobs.set(first, func(wk *jobsystem.Worker) { wk.Online, wk.OfflineSince = false, time.Time{} })
+				w.pass()
+				if got := w.state(); got != state.MachineReady || !slices.Equal(w.provider.connected, []string{first, first}) {
+					t.Errorf("state %s, connected %v; want the forward restarted and the machine kept", got, w.provider.connected)
+				}
+				return
+			}
 			w.offline()
 			w.advance(time.Minute)
 			w.pass()
@@ -439,7 +449,7 @@ func TestEngine_KeepAlive(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, tt.config)
+			w := newWorld(t, tt.config, false)
 			w.ready()
 			w.jobs.set(first, func(wk *jobsystem.Worker) { wk.RunningJobs = 1 })
 			if tt.breaks != nil {
@@ -463,7 +473,7 @@ func TestEngine_KeepAlive(t *testing.T) {
 	}
 
 	t.Run("reports a failure", func(t *testing.T) {
-		w := newWorld(t, "")
+		w := newWorld(t, "", false)
 		w.provider.keepAliveErr = errors.New("boat is down")
 		w.ready()
 		w.pass()
@@ -494,7 +504,7 @@ func TestEngine_Abandon(t *testing.T) {
 	}
 	for _, tt := range offline {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, "")
+			w := newWorld(t, "", false)
 			w.ready()
 			w.jobs.drainErr = tt.drainErr
 			w.offline()
@@ -534,7 +544,7 @@ func TestEngine_Abandon(t *testing.T) {
 	}
 	for _, tt := range undeletable {
 		t.Run(tt.name, func(t *testing.T) {
-			w := newWorld(t, "[machines]\nretire_idle_after = \"30m\"\n")
+			w := newWorld(t, "[machines]\nretire_idle_after = \"30m\"\n", false)
 			w.ready()
 			w.provider.deleteErr = errors.New("the api key may not delete")
 			w.advance(time.Hour)
@@ -567,7 +577,7 @@ func TestEngine_Abandon(t *testing.T) {
 	}
 
 	t.Run("first failure counts across a restart", func(t *testing.T) {
-		w := newWorld(t, "[machines]\nretire_idle_after = \"30m\"\n")
+		w := newWorld(t, "[machines]\nretire_idle_after = \"30m\"\n", false)
 		w.ready()
 		w.provider.deleteErr = errors.New("the api key may not delete")
 		w.advance(time.Hour)

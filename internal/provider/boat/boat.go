@@ -51,21 +51,18 @@ type Provider struct {
 	forwards map[string]*forward
 }
 
-func Open(account config.Account, client *http.Client, owner provider.Owner, log io.Writer) (*Provider, error) {
-	var a struct {
-		Org         string `toml:"org"`
-		Environment string `toml:"environment"`
-	}
-	if err := account.Decode(&a); err != nil {
+func Open(cfg config.Boat, client *http.Client, owner provider.Owner, log io.Writer) (*Provider, error) {
+	home, err := config.Home()
+	if err != nil {
 		return nil, err
 	}
-	token, err := Token(config.Home())
+	token, err := Token(home)
 	if err != nil {
 		return nil, err
 	}
 	return New(Options{
-		Org:         a.Org,
-		Environment: a.Environment,
+		Org:         cfg.Org,
+		Environment: cfg.Environment,
 		Token:       token,
 		Client:      client,
 		Owner:       owner,

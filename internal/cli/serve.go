@@ -41,7 +41,11 @@ func serveCmd(d deps) *cobra.Command {
 }
 
 func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, errOut io.Writer) error {
-	unlock, err := state.Lock(config.StatePath("trireme.lock"))
+	lockPath, err := config.StatePath("trireme.lock")
+	if err != nil {
+		return err
+	}
+	unlock, err := state.Lock(lockPath)
 	if err != nil {
 		return err
 	}
@@ -50,30 +54,36 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 	if err != nil {
 		return err
 	}
-	providers, err := openProviders(d, owner, errOut)
+	layers, err := config.Default()
 	if err != nil {
 		return err
 	}
-	defer func() {
-		for _, p := range providers {
-			if c, ok := p.(io.Closer); ok {
-				c.Close()
-			}
-		}
-	}()
-	store, err := state.Open(config.StatePath("trireme.db"))
+	p, err := openBoat(d, layers, owner, errOut)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	dbPath, err := config.StatePath("trireme.db")
+	if err != nil {
+		return err
+	}
+	store, err := state.Open(dbPath)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	catalogPath, err := config.CachePath("catalog.json")
+	if err != nil {
+		return err
+	}
 
 	engine := pool.New(pool.Options{
 		Jobs:        takt.New(d.takt),
-		Providers:   providers,
+		Provider:    p,
 		Store:       store,
 		Now:         d.now,
-		Config:      config.Default(),
-		CatalogPath: config.CachePath("catalog.json"),
+		Config:      layers,
+		CatalogPath: catalogPath,
 		DryRun:      dryRun,
 		Owner:       owner,
 		Notify:      func(ev state.Event) { fmt.Fprintln(out, describeEvent(ev, dryRun)) },
@@ -91,12 +101,8 @@ func serve(ctx context.Context, d deps, every time.Duration, dryRun bool, out, e
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
-		res, err := engine.Pass(ctx)
-		if err != nil && ctx.Err() == nil {
+		if _, err := engine.Pass(ctx); err != nil && ctx.Err() == nil {
 			fmt.Fprintf(errOut, "pass failed: %v\n", err)
-		}
-		for _, ev := range res.Recorded {
-			fmt.Fprintln(out, describeEvent(ev, dryRun))
 		}
 		select {
 		case <-ctx.Done():
@@ -115,7 +121,11 @@ func currentOwner() (provider.Owner, error) {
 	if err != nil {
 		return provider.Owner{}, fmt.Errorf("reading the host name: %w", err)
 	}
-	id, err := state.InstanceID(config.StatePath("instance-id"))
+	path, err := config.StatePath("instance-id")
+	if err != nil {
+		return provider.Owner{}, err
+	}
+	id, err := state.InstanceID(path)
 	if err != nil {
 		return provider.Owner{}, err
 	}
