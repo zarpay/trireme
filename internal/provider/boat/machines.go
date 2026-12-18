@@ -21,12 +21,13 @@ const (
 )
 
 type sandbox struct {
-	ID     string            `json:"id"`
-	Name   string            `json:"name"`
-	Type   string            `json:"type"`
-	State  string            `json:"state"`
-	Error  string            `json:"error"`
-	Labels map[string]string `json:"labels"`
+	ID       string            `json:"id"`
+	Name     string            `json:"name"`
+	Type     string            `json:"type"`
+	State    string            `json:"state"`
+	Hydrated bool              `json:"hydrated"`
+	Error    string            `json:"error"`
+	Labels   map[string]string `json:"labels"`
 }
 
 func (s sandbox) machine() provider.Machine {
@@ -102,10 +103,12 @@ func (p *Provider) waitReady(ctx context.Context, m provider.Machine) error {
 		}
 		switch s.State {
 		case "ready", "idle", "running":
-			return nil
+			if s.Hydrated {
+				return nil
+			}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%s (%s) is still %s after %s", m.Name, m.ID, s.State, readyTimeout)
+			return fmt.Errorf("%s (%s) is still %s and restoring its disk after %s", m.Name, m.ID, s.State, readyTimeout)
 		}
 		if err := sleep(ctx, pollEvery); err != nil {
 			return err

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -57,7 +58,7 @@ func newFakeBoat(t *testing.T, handle http.HandlerFunc) (*boat.Provider, *fakeBo
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := boat.New(boat.Options{Token: "boat_x", Client: &http.Client{Transport: redirect{target}}, Owner: me, CLI: "boat"})
+	p := boat.New(boat.Options{Token: "boat_x", Client: &http.Client{Transport: redirect{target}}, Owner: me, CLI: "true"})
 	return p, f
 }
 
@@ -83,6 +84,33 @@ func TestProvider_Launch(t *testing.T) {
 	}
 	if got := f.sent(); len(got) != 2 || got[1] != "DELETE /api/v1/sandboxes/bx_1" {
 		t.Errorf("requests = %v, want the sandbox deleted", got)
+	}
+}
+
+func TestProvider_LaunchWaitsForRestore(t *testing.T) {
+	gets := 0
+	p, f := newFakeBoat(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			w.Write([]byte(`{"sandbox": {"id": "bx_1", "name": "trireme-hans-x", "state": "provisioning", "labels": {"trireme.user": "hans", "trireme.host": "box", "trireme.instance": "i1"}}}`))
+		case http.MethodGet:
+			gets++
+			w.Write([]byte(`{"sandbox": {"id": "bx_1", "state": "ready", "hydrated": ` + strconv.FormatBool(gets > 1) + `}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	m, err := p.Launch(context.Background(), provider.Spec{Type: "small", Name: "trireme-hans-x", Labels: me.Labels()})
+
+	if err != nil {
+		t.Fatalf("Launch() error = %v", err)
+	}
+	if m.ID != "bx_1" {
+		t.Errorf("Launch() = %+v, want bx_1", m)
+	}
+	if got := f.sent(); len(got) != 3 {
+		t.Errorf("requests = %v, want the sandbox read until its disk is restored", got)
 	}
 }
 
