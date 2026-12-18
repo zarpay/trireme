@@ -56,7 +56,7 @@ func TestAdapter_Work(t *testing.T) {
 			status: recording(t, "status.json"),
 			want: []jobsystem.Work{{
 				ID:           "20261217-090840-5a600d36",
-				Requirements: jobsystem.Requirements{MemoryMB: 12288, Traits: []string{}},
+				Requirements: jobsystem.Requirements{MemoryMB: 14336, Traits: []string{}},
 				Source:       "/home/user/Source/zar/core",
 				WaitingSince: parseTime(t, "2026-12-17T09:08:40.212129554+01:00"),
 				Reason:       "waits for rocinante: 8.9 GB of 8.9 GB of the memory for jobs free, needs 14 GB",
@@ -72,7 +72,8 @@ func TestAdapter_Work(t *testing.T) {
 			status: `{"queued": [
 				{"id": "room", "needs": {"cores": 2, "mem_mb": 4096, "features": ["browser"]}, "wait_reason": "a: 0 of 8 cores free", "wait_room": "a: 0 of 8 cores free"},
 				{"id": "container", "container": {}, "needs": {"cores": 2, "features": ["cuda", "browser", "chrome"]}},
-				{"id": "here", "here": true, "needs": {"cores": 1}}
+				{"id": "here", "here": true, "needs": {"cores": 1}},
+				{"id": "docker", "needs": {"cores": 0, "mem_mb": 0}, "wait_reason": "rocinante: CPU 93% busy, needs 2 cores · trireme-hschne-odilcs: Docker has 3.8 GB memory (needs 7 GB) · b: needs 6 GB plus 963 MB spare"}
 			]}`,
 			want: []jobsystem.Work{
 				{
@@ -84,6 +85,11 @@ func TestAdapter_Work(t *testing.T) {
 				{
 					ID:           "container",
 					Requirements: jobsystem.Requirements{Cores: 2, Traits: []string{"cuda"}},
+				},
+				{
+					ID:           "docker",
+					Requirements: jobsystem.Requirements{MemoryMB: 7168, Traits: []string{}},
+					Reason:       "rocinante: CPU 93% busy, needs 2 cores · trireme-hschne-odilcs: Docker has 3.8 GB memory (needs 7 GB) · b: needs 6 GB plus 963 MB spare",
 				},
 			},
 		},
