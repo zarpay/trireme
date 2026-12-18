@@ -117,7 +117,7 @@ func (a *Adapter) Work(ctx context.Context) ([]jobsystem.Work, error) {
 		}
 		work = append(work, jobsystem.Work{
 			ID:           j.ID,
-			Requirements: jobsystem.Requirements{Cores: j.Needs.Cores, MemoryMB: max(j.Needs.MemMB, neededMB(j.WaitReason)), Traits: traits},
+			Requirements: jobsystem.Requirements{Cores: max(j.Needs.Cores, neededCores(j.WaitReason)), MemoryMB: max(j.Needs.MemMB, neededMB(j.WaitReason)), Traits: traits},
 			Source:       j.WorkDir,
 			WaitingSince: j.CreatedAt,
 			WaitsForRoom: j.WaitRoom != "",
@@ -127,11 +127,11 @@ func (a *Adapter) Work(ctx context.Context) ([]jobsystem.Work, error) {
 	return work, nil
 }
 
-var needs = regexp.MustCompile(`needs (\d+(?:\.\d+)?) (GB|MB)`)
+var memory = regexp.MustCompile(`needs (\d+(?:\.\d+)?) (GB|MB)`)
 
 func neededMB(reason string) int {
 	most := 0.0
-	for _, m := range needs.FindAllStringSubmatch(reason, -1) {
+	for _, m := range memory.FindAllStringSubmatch(reason, -1) {
 		n, err := strconv.ParseFloat(m[1], 64)
 		if err != nil {
 			continue
@@ -142,6 +142,20 @@ func neededMB(reason string) int {
 		most = max(most, n)
 	}
 	return int(math.Ceil(most))
+}
+
+var cores = regexp.MustCompile(`needs (\d+) cores?|cores? \(needs (\d+)\)`)
+
+func neededCores(reason string) int {
+	most := 0
+	for _, m := range cores.FindAllStringSubmatch(reason, -1) {
+		n, err := strconv.Atoi(m[1] + m[2])
+		if err != nil {
+			continue
+		}
+		most = max(most, n)
+	}
+	return most
 }
 
 func (a *Adapter) Workers(ctx context.Context) ([]jobsystem.Worker, error) {
